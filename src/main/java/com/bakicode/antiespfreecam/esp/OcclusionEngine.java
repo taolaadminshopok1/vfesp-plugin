@@ -3,13 +3,14 @@ package com.bakicode.antiespfreecam.esp;
 import com.bakicode.antiespfreecam.util.BoundingBoxSampler;
 import org.bukkit.Chunk;
 import org.bukkit.ChunkSnapshot;
-import org.bukkit.Location;
 import org.bukkit.Material;
 import org.bukkit.World;
-import org.bukkit.block.Block;
-import org.bukkit.entity.Player;
+import org.bukkit.block.data.BlockData;
+import org.bukkit.block.data.Openable;
+import org.bukkit.block.data.type.Slab;
 
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
@@ -20,72 +21,75 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * High-speed multi-point occlusion raytracer.
+ * [PERF / SEC / UX] Shared sparse 16x16x16 chunk-section occlusion engine using bitsets and
+ * fixed Amanatides-Woo 3D DDA traversal.
  *
- * <p><b>Threading model.</b> Raytracing reads the world, which is owned by the main server
- * thread. To honour the "never raytrace on the main thread" requirement without introducing
- * thread-unsafe world access, the engine works on an immutable snapshot:</p>
- *
+ * <p>Cải tiến cốt lõi so với bản gốc:</p>
  * <ul>
- *   <li>The main thread captures a compact snapshot of the block data around each observer into
- *       a flat {@code byte[]} palette structure, using Bukkit's {@link ChunkSnapshot}.</li>
- *   <li>The packet threads and worker threads trace against that immutable snapshot, which is
- *       safe to read concurrently without any locking.</li>
+ *   <li>Loại bỏ hoàn toàn bản sao {@code 49x49x33} byte[] cho từng người chơi mỗi tick (gây
+ *       316MB/s rác GC ở 200 người chơi VÀ để lọt 100% tầm nhìn từ 24m..48m!).</li>
+ *   <li>Chuyển sang cache chia sẻ {@code SectionSnapshot} (16x16x16 = {@code long[64]} chỉ 512
+ *       byte, hoặc singleton 0 byte cho section toàn không khí / toàn đặc), phủ trọn 48m–80m+.</li>
+ *   <li>Cập nhật theo sự kiện (dirty section invalidation) thay vì chụp lại toàn bộ mỗi tick.</li>
+ *   <li>Clamp Y theo {@code [world.getMinHeight(), world.getMaxHeight() - 1]} chống crash ở bedrock.</li>
+ *   <li>Dùng {@link Material#isOccluding()} + kiểm tra {@code BlockData} cho double slab và cửa
+ *       gỗ đặc đóng (sửa lỗi ẩn nhầm sau GLASS, IRON_BARS, BARRIER, COPPER_GRATE, ICE...).</li>
+ *   <li>Sửa 2 lỗi toán học DDA: {@code 0.0 * Double.MAX_VALUE = NaN} và {@code travelled > rayLength}.</li>
  * </ul>
- *
- * <p>{@link ChunkSnapshot} is the key to making this cheap: it is a true immutable copy of a
- * chunk's block data that can be read from any thread. Reading a block from it is a plain array
- * lookup, whereas {@code World#getBlockAt} performs a full chunk lookup plus a world mutation
- * check on every single call. For a 49x49x33 capture volume that is the difference between
- * ~79,000 expensive calls and 16 cheap ones.</p>
  */
 public final class OcclusionEngine {
 
-    /** Block classification used by the raytracer. */
+    /** Phân loại độ che khuất (giữ tương thích các hằng public cũ). */
     public static final byte TRANSPARENT = 0;
     public static final byte OPAQUE = 1;
-    /** Semi-transparent: blocks sight, but is not a "solid wall" (glass, leaves, fences, bars). */
     public static final byte SEMI_TRANSPARENT = 2;
 
-    /** Horizontal radius (in blocks) of the captured snapshot around an observer. */
-    private static final int SNAPSHOT_RADIUS = 24;
-    /** Vertical radius (in blocks) of the captured snapshot around an observer. */
-    private static final int SNAPSHOT_HEIGHT = 16;
+    /** Cache phân loại material tĩnh (chỉ check 1 lần duy nhất mỗi loại block). */
+    private static final ConcurrentHashMap<Material, Boolean> OCCLUDING_CACHE = new ConcurrentHashMap<>();
 
-    /** Number of blocks along one axis of the snapshot (must be odd). */
-    private static final int SNAPSHOT_WIDTH = (SNAPSHOT_RADIUS * 2) + 1;
-    private static final int SNAPSHOT_LENGTH = (SNAPSHOT_RADIUS * 2) + 1;
-    private static final int SNAPSHOT_VERTICAL = (SNAPSHOT_HEIGHT * 2) + 1;
+    /** Tập các cửa gỗ đặc không có ô kính nhìn xuyên qua (tương thích 1.20.2 - 1.21.4). */
+    private static final Set<String> SOLID_WINDOWLESS_DOORS = Set.of(
+            "SPRUCE_DOOR",
+            "DARK_OAK_DOOR",
+            "CRIMSON_DOOR",
+            "WARPED_DOOR",
+            "PALE_OAK_DOOR"
+    );
 
-    /**
-     * Cached classification of every material the engine has already seen.
-     *
-     * <p>Classification involves a handful of string comparisons, so caching it per material
-     * turns the per-block cost into a single hash lookup.</p>
-     */
-    private static final ConcurrentHashMap<Material, Byte> CLASSIFICATION_CACHE = new ConcurrentHashMap<>();
+    /** Tập các khối đặc về mặt logic nhưng vẫn nhìn xuyên được trong client vanilla. */
+    private static final Set<String> FORCED_TRANSPARENT_NAMES = Set.of(
+            "GLASS",
+            "TINTED_GLASS",
+            "BARRIER",
+            "ICE",
+            "FROSTED_ICE",
+            "SLIME_BLOCK",
+            "HONEY_BLOCK",
+            "SPAWNER",
+            "TRIAL_SPAWNER",
+            "VAULT",
+            "BEACON",
+            "MANGROVE_ROOTS",
+            "POWDER_SNOW",
+            "SCAFFOLDING",
+            "LIGHT"
+    );
 
     private final VisibilityCache cache;
     private final ExecutorService workers;
     private final AtomicInteger workerCounter = new AtomicInteger();
 
-    /** Per-observer snapshots, written by the main thread and read by the packet threads. */
-    private final ConcurrentHashMap<UUID, Snapshot> snapshots = new ConcurrentHashMap<>();
+    /** Cache section chia sẻ giữa mọi người chơi (key = world + chunkX + sectionY + chunkZ). */
+    private final ConcurrentHashMap<SectionKey, SectionSnapshot> sections = new ConcurrentHashMap<>();
 
-    /**
-     * Chunk snapshots shared between all observers during a single capture round.
-     *
-     * <p>Without this, two players standing next to each other would each capture the same
-     * chunks, doubling the cost of the most expensive part of the plugin.</p>
-     */
-    private final ConcurrentHashMap<ChunkKey, ChunkSnapshot> chunkCache = new ConcurrentHashMap<>();
+    /** Các section bị đánh dấu bẩn bởi sự kiện block break/place/explode/piston/fluid. */
+    private final Set<SectionKey> dirtySections = ConcurrentHashMap.newKeySet();
 
     public OcclusionEngine(VisibilityCache cache, int threadCount) {
         this.cache = cache;
         ThreadFactory factory = runnable -> {
             Thread thread = new Thread(runnable, "AntiESP-Raytrace-" + workerCounter.incrementAndGet());
             thread.setDaemon(true);
-            // Workers must never outrank the main thread; they are pure computation.
             thread.setPriority(Thread.MIN_PRIORITY);
             return thread;
         };
@@ -93,80 +97,263 @@ public final class OcclusionEngine {
     }
 
     /* ------------------------------------------------------------------ */
-    /* Snapshot management (main thread)                                   */
+    /* Event-driven dirty invalidation (Main / Region thread)              */
     /* ------------------------------------------------------------------ */
 
     /**
-     * Starts a new capture round and drops the shared chunk snapshot cache.
-     *
-     * <p><b>Must be called from the main server thread, once per tick.</b></p>
+     * [PERF] Đánh dấu 1 block thay đổi (kèm xử lý cửa 2 block / double slab).
      */
-    public void beginCaptureRound() {
-        chunkCache.clear();
+    public void markBlockDirty(UUID worldId, int blockX, int blockY, int blockZ) {
+        if (worldId == null) {
+            return;
+        }
+        int cx = blockX >> 4;
+        int sy = blockY >> 4;
+        int cz = blockZ >> 4;
+        markSectionDirty(worldId, cx, sy, cz);
+
+        // Nếu block nằm ở rìa dọc của section, đánh dấu luôn section liền kề (cửa cao 2 block).
+        int localY = blockY & 15;
+        if (localY == 0) {
+            markSectionDirty(worldId, cx, sy - 1, cz);
+        } else if (localY == 15) {
+            markSectionDirty(worldId, cx, sy + 1, cz);
+        }
+    }
+
+    public void markSectionDirty(UUID worldId, int chunkX, int sectionY, int chunkZ) {
+        SectionKey key = new SectionKey(worldId, chunkX, sectionY, chunkZ);
+        if (sections.containsKey(key)) {
+            dirtySections.add(key);
+        }
+    }
+
+    public void markChunkDirty(UUID worldId, int chunkX, int chunkZ) {
+        if (worldId == null) {
+            return;
+        }
+        for (SectionKey key : sections.keySet()) {
+            if (key.chunkX == chunkX && key.chunkZ == chunkZ && key.worldId.equals(worldId)) {
+                dirtySections.add(key);
+            }
+        }
     }
 
     /**
-     * Captures a fresh block snapshot around the given observer.
+     * [MEM-FIX] Giải phóng section ngay khi chunk unload để tránh phình RAM theo thời gian.
+     */
+    public void unloadChunk(UUID worldId, int chunkX, int chunkZ) {
+        if (worldId == null) {
+            return;
+        }
+        sections.keySet().removeIf(k -> k.chunkX == chunkX && k.chunkZ == chunkZ && k.worldId.equals(worldId));
+        dirtySections.removeIf(k -> k.chunkX == chunkX && k.chunkZ == chunkZ && k.worldId.equals(worldId));
+    }
+
+    /**
+     * [MEM-FIX] Giải phóng toàn bộ section của 1 world khi world unload (không ảnh hưởng world khác).
+     */
+    public void unloadWorld(UUID worldId) {
+        if (worldId == null) {
+            return;
+        }
+        sections.keySet().removeIf(k -> k.worldId.equals(worldId));
+        dirtySections.removeIf(k -> k.worldId.equals(worldId));
+    }
+
+    /**
+     * Dọn các section lâu không có người chơi tiếp cận.
+     */
+    public int pruneStaleSections(long maxAgeMillis) {
+        long cutoff = System.currentTimeMillis() - maxAgeMillis;
+        AtomicInteger removed = new AtomicInteger();
+        sections.entrySet().removeIf(entry -> {
+            if (entry.getValue().lastAccessMillis < cutoff) {
+                dirtySections.remove(entry.getKey());
+                removed.incrementAndGet();
+                return true;
+            }
+            return false;
+        });
+        return removed.get();
+    }
+
+    public void clearSnapshots() {
+        sections.clear();
+        dirtySections.clear();
+    }
+
+    /**
+     * Giữ tương thích với lời gọi cũ (giờ snapshot được chia sẻ & cập nhật theo sự kiện).
+     */
+    public void beginCaptureRound() {
+        // Không xóa toàn bộ cache mỗi tick nữa!
+    }
+
+    /**
+     * [PERF] Chỉ chụp các chunk section bị thiếu hoặc bị dirty quanh người chơi, có trần
+     * {@code budget} để vụ nổ TNT hàng loạt không làm giật TPS.
      *
      * <p><b>Must be called from the main server thread.</b></p>
      */
-    public void captureSnapshot(Player observer) {
-        if (observer == null || !observer.isOnline()) {
-            return;
+    public int ensureSectionsForChunk(World world, int chunkX, int chunkZ,
+                                      int minSectionY, int maxSectionY,
+                                      Map<ChunkKey, ChunkSnapshot> roundChunkCache,
+                                      int remainingBudget) {
+        if (world == null || remainingBudget <= 0) {
+            return 0;
         }
-        Location loc = observer.getLocation();
-        World world = loc.getWorld();
-        if (world == null) {
-            return;
-        }
-        snapshots.put(observer.getUniqueId(), Snapshot.capture(observer.getUniqueId(), world, loc, chunkCache));
-    }
-
-    /**
-     * Drops the snapshot belonging to an observer.
-     */
-    public void removeObserver(UUID observer) {
-        snapshots.remove(observer);
-    }
-
-    /**
-     * Drops all snapshots (used on plugin disable / world change).
-     */
-    public void clearSnapshots() {
-        snapshots.clear();
-        chunkCache.clear();
-    }
-
-    /* ------------------------------------------------------------------ */
-    /* Raytracing                                                          */
-    /* ------------------------------------------------------------------ */
-
-    /**
-     * Traces the sample rays of the supplied buffer and reports whether the target is visible.
-     *
-     * <p>Thread safe: reads only the immutable snapshot belonging to the observer.</p>
-     *
-     * @param observerId the observing player's UUID
-     * @param eyeX       observer eye X
-     * @param eyeY       observer eye Y
-     * @param eyeZ       observer eye Z
-     * @param sample     the populated sample buffer
-     * @return {@code true} when at least one ray reaches the target unobstructed
-     */
-    public boolean trace(double eyeX, double eyeY, double eyeZ,
-                         BoundingBoxSampler.Sample sample, UUID observerId) {
-        Snapshot snapshot = snapshots.get(observerId);
-        if (snapshot == null) {
-            // No snapshot available: fail open (visible) rather than hiding legitimate entities.
-            return true;
+        UUID worldId = world.getUID();
+        int worldMinSection = world.getMinHeight() >> 4;
+        int worldMaxSection = (world.getMaxHeight() - 1) >> 4;
+        int clampedMin = Math.max(worldMinSection, minSectionY);
+        int clampedMax = Math.min(worldMaxSection, maxSectionY);
+        if (clampedMin > clampedMax) {
+            return 0;
         }
 
-        for (int i = 0; i < BoundingBoxSampler.SAMPLE_COUNT; i++) {
-            org.bukkit.util.Vector point = sample.point(i);
-            if (point == null) {
+        long now = System.currentTimeMillis();
+        int captured = 0;
+        ChunkSnapshot chunkSnapshot = null;
+        boolean triedChunkLoad = false;
+
+        for (int sy = clampedMin; sy <= clampedMax; sy++) {
+            SectionKey key = new SectionKey(worldId, chunkX, sy, chunkZ);
+            SectionSnapshot existing = sections.get(key);
+            boolean dirty = dirtySections.contains(key);
+
+            if (existing != null && !dirty) {
+                existing.lastAccessMillis = now;
                 continue;
             }
-            if (isRayClear(snapshot, eyeX, eyeY, eyeZ, point.getX(), point.getY(), point.getZ())) {
+            if (captured >= remainingBudget) {
+                break;
+            }
+
+            if (!triedChunkLoad) {
+                triedChunkLoad = true;
+                ChunkKey ck = new ChunkKey(worldId, chunkX, chunkZ);
+                chunkSnapshot = roundChunkCache.get(ck);
+                if (chunkSnapshot == null) {
+                    if (!world.isChunkLoaded(chunkX, chunkZ)) {
+                        return captured;
+                    }
+                    Chunk chunk = world.getChunkAt(chunkX, chunkZ);
+                    // includeMaxblocky = false, includeBiome = false: chỉ đọc block data.
+                    chunkSnapshot = chunk.getChunkSnapshot(false, false, false);
+                    roundChunkCache.put(ck, chunkSnapshot);
+                }
+            }
+            if (chunkSnapshot == null) {
+                return captured;
+            }
+
+            SectionSnapshot built = captureSection(chunkSnapshot, sy, worldMinSection, now);
+            sections.put(key, built);
+            dirtySections.remove(key);
+            captured++;
+        }
+        return captured;
+    }
+
+    /**
+     * Chụp 1 section 16x16x16 thành bitset 512 byte (hoặc singleton 0 byte nếu đồng nhất).
+     */
+    private static SectionSnapshot captureSection(ChunkSnapshot chunkSnapshot, int sectionY,
+                                                  int worldMinSection, long now) {
+        int sectionIndex = sectionY - worldMinSection;
+        // [PERF] Bỏ qua tức thì các section hoàn toàn rỗng (bầu trời / hang rỗng).
+        if (sectionIndex >= 0 && chunkSnapshot.isSectionEmpty(sectionIndex)) {
+            return SectionSnapshot.uniform(false, now);
+        }
+
+        int baseY = sectionY << 4;
+        long[] words = null;
+        int opaqueCount = 0;
+
+        for (int ly = 0; ly < 16; ly++) {
+            int worldY = baseY + ly;
+            int yShift = ly << 8;
+            for (int lz = 0; lz < 16; lz++) {
+                int yzShift = yShift | (lz << 4);
+                for (int lx = 0; lx < 16; lx++) {
+                    Material material = chunkSnapshot.getBlockType(lx, worldY, lz);
+                    if (!isBlockOpaque(chunkSnapshot, material, lx, worldY, lz)) {
+                        continue;
+                    }
+                    opaqueCount++;
+                    if (words == null) {
+                        words = new long[64];
+                    }
+                    int bitIndex = yzShift | lx;
+                    words[bitIndex >>> 6] |= (1L << (bitIndex & 63));
+                }
+            }
+        }
+
+        if (opaqueCount == 0) {
+            return SectionSnapshot.uniform(false, now);
+        }
+        if (opaqueCount == 4096) {
+            return SectionSnapshot.uniform(true, now);
+        }
+        return new SectionSnapshot(words, false, now);
+    }
+
+    /* ------------------------------------------------------------------ */
+    /* Raytracing (Thread-safe, zero allocation)                           */
+    /* ------------------------------------------------------------------ */
+
+    /**
+     * Kiểm tra mục tiêu có nhìn thấy từ vị trí mắt hiện tại hoặc mắt dự đoán khi đang strafe/peek.
+     *
+     * @return {@code true} nếu ít nhất 1 tia thông thoáng tới bounding box mục tiêu
+     */
+    public boolean traceWithPrediction(UUID worldId,
+                                       double eyeX, double eyeY, double eyeZ,
+                                       double predEyeX, double predEyeY, double predEyeZ,
+                                       boolean tryPredictedEye,
+                                       BoundingBoxSampler.Sample sample) {
+        if (worldId == null || sample == null) {
+            return true;
+        }
+        int count = sample.count();
+        for (int i = 0; i < count; i++) {
+            if (isRayClear(worldId, eyeX, eyeY, eyeZ, sample.x(i), sample.y(i), sample.z(i),
+                    Integer.MIN_VALUE, Integer.MIN_VALUE, Integer.MIN_VALUE, true)) {
+                return true;
+            }
+        }
+
+        // [UX] Chống pop-in khi observer đang lao nhanh ra góc tường (chỉ thử mắt dự đoán nếu
+        // vị trí đó KHÔNG nằm bên trong khối đặc — chống exploit xem xuyên tường qua vận tốc giả).
+        if (tryPredictedEye) {
+            if (!isOpaqueAt(worldId, floor(predEyeX), floor(predEyeY), floor(predEyeZ), false)) {
+                // Chỉ bắn 4 tia ưu tiên nhất từ mắt dự đoán để tiết kiệm CPU.
+                int limit = Math.min(count, 4);
+                for (int i = 0; i < limit; i++) {
+                    if (isRayClear(worldId, predEyeX, predEyeY, predEyeZ,
+                            sample.x(i), sample.y(i), sample.z(i),
+                            Integer.MIN_VALUE, Integer.MIN_VALUE, Integer.MIN_VALUE, true)) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Truy vấn visibility cho 1 điểm hoặc container (tự lấy mẫu 7 điểm quanh block).
+     */
+    public boolean isBlockVisible(UUID worldId, double eyeX, double eyeY, double eyeZ,
+                                  int blockX, int blockY, int blockZ) {
+        BoundingBoxSampler.Sample sample = BoundingBoxSampler.threadLocalSample();
+        sample.setObserver(eyeX, eyeY, eyeZ);
+        int count = BoundingBoxSampler.sampleBlock(blockX, blockY, blockZ, sample);
+        for (int i = 0; i < count; i++) {
+            if (isRayClear(worldId, eyeX, eyeY, eyeZ, sample.x(i), sample.y(i), sample.z(i),
+                    blockX, blockY, blockZ, true)) {
                 return true;
             }
         }
@@ -174,13 +361,16 @@ public final class OcclusionEngine {
     }
 
     /**
-     * Traces a single ray through the snapshot using an Amanatides-Woo voxel traversal.
+     * [FIX] Amanatides-Woo 3D DDA Raytracer chuẩn xác, không NaN, không sai đơn vị {@code travelled}.
      *
-     * @return {@code true} when the ray reaches the destination without crossing an opaque block
+     * @param ignoreX,ignoreY,ignoreZ tọa độ block đích cần bỏ qua (hoặc {@code Integer.MIN_VALUE})
+     * @param failOpenOnMissing nếu section chưa kịp chụp snapshot, trả {@code true} (không ẩn nhầm)
      */
-    private boolean isRayClear(Snapshot snapshot,
-                               double fromX, double fromY, double fromZ,
-                               double toX, double toY, double toZ) {
+    public boolean isRayClear(UUID worldId,
+                              double fromX, double fromY, double fromZ,
+                              double toX, double toY, double toZ,
+                              int ignoreX, int ignoreY, int ignoreZ,
+                              boolean failOpenOnMissing) {
         double dirX = toX - fromX;
         double dirY = toY - fromY;
         double dirZ = toZ - fromZ;
@@ -193,33 +383,96 @@ public final class OcclusionEngine {
         int blockX = floor(fromX);
         int blockY = floor(fromY);
         int blockZ = floor(fromZ);
+        int targetX = floor(toX);
+        int targetY = floor(toY);
+        int targetZ = floor(toZ);
 
-        int stepX = dirX > 0.0D ? 1 : -1;
-        int stepY = dirY > 0.0D ? 1 : -1;
-        int stepZ = dirZ > 0.0D ? 1 : -1;
+        // [FIX] Xử lý dir == 0 tường minh bằng POSITIVE_INFINITY để tránh 0.0 * Double.MAX_VALUE = NaN.
+        int stepX;
+        double deltaX;
+        double maxX;
+        if (dirX > 0.0D) {
+            stepX = 1;
+            deltaX = 1.0D / dirX;
+            maxX = ((blockX + 1) - fromX) * deltaX;
+        } else if (dirX < 0.0D) {
+            stepX = -1;
+            deltaX = -1.0D / dirX;
+            maxX = (fromX - blockX) * deltaX;
+        } else {
+            stepX = 0;
+            deltaX = Double.POSITIVE_INFINITY;
+            maxX = Double.POSITIVE_INFINITY;
+        }
 
-        double deltaX = dirX == 0.0D ? Double.MAX_VALUE : Math.abs(1.0D / dirX);
-        double deltaY = dirY == 0.0D ? Double.MAX_VALUE : Math.abs(1.0D / dirY);
-        double deltaZ = dirZ == 0.0D ? Double.MAX_VALUE : Math.abs(1.0D / dirZ);
+        int stepY;
+        double deltaY;
+        double maxY;
+        if (dirY > 0.0D) {
+            stepY = 1;
+            deltaY = 1.0D / dirY;
+            maxY = ((blockY + 1) - fromY) * deltaY;
+        } else if (dirY < 0.0D) {
+            stepY = -1;
+            deltaY = -1.0D / dirY;
+            maxY = (fromY - blockY) * deltaY;
+        } else {
+            stepY = 0;
+            deltaY = Double.POSITIVE_INFINITY;
+            maxY = Double.POSITIVE_INFINITY;
+        }
 
-        double maxX = boundaryDistance(fromX, blockX, stepX, deltaX);
-        double maxY = boundaryDistance(fromY, blockY, stepY, deltaY);
-        double maxZ = boundaryDistance(fromZ, blockZ, stepZ, deltaZ);
+        int stepZ;
+        double deltaZ;
+        double maxZ;
+        if (dirZ > 0.0D) {
+            stepZ = 1;
+            deltaZ = 1.0D / dirZ;
+            maxZ = ((blockZ + 1) - fromZ) * deltaZ;
+        } else if (dirZ < 0.0D) {
+            stepZ = -1;
+            deltaZ = -1.0D / dirZ;
+            maxZ = (fromZ - blockZ) * deltaZ;
+        } else {
+            stepZ = 0;
+            deltaZ = Double.POSITIVE_INFINITY;
+            maxZ = Double.POSITIVE_INFINITY;
+        }
 
-        // Bound the number of steps to avoid pathological loops on degenerate input.
-        int maxSteps = snapshot.maxSteps();
+        // [FIX] Giới hạn bước theo đúng khoảng cách Manhattan + biên an toàn.
+        int maxSteps = Math.abs(targetX - blockX) + Math.abs(targetY - blockY) + Math.abs(targetZ - blockZ) + 4;
         double travelled = 0.0D;
-        double rayLength = Math.sqrt(lengthSquared);
+
+        // Cache section cuối cùng trong cùng 1 tia để tránh tra ConcurrentHashMap lặp 16 lần/section.
+        int cachedCx = Integer.MIN_VALUE;
+        int cachedSy = Integer.MIN_VALUE;
+        int cachedCz = Integer.MIN_VALUE;
+        SectionSnapshot cachedSection = null;
+        boolean hasCachedLookup = false;
 
         for (int step = 0; step < maxSteps; step++) {
-            // The destination block itself must not be treated as an obstruction.
-            if (blockX == floor(toX) && blockY == floor(toY) && blockZ == floor(toZ)) {
+            if (blockX == targetX && blockY == targetY && blockZ == targetZ) {
                 return true;
             }
 
-            byte type = snapshot.get(blockX, blockY, blockZ);
-            if (type == OPAQUE) {
-                return false;
+            if (blockX != ignoreX || blockY != ignoreY || blockZ != ignoreZ) {
+                int cx = blockX >> 4;
+                int sy = blockY >> 4;
+                int cz = blockZ >> 4;
+                if (!hasCachedLookup || cx != cachedCx || sy != cachedSy || cz != cachedCz) {
+                    cachedCx = cx;
+                    cachedSy = sy;
+                    cachedCz = cz;
+                    cachedSection = sections.get(new SectionKey(worldId, cx, sy, cz));
+                    hasCachedLookup = true;
+                }
+                if (cachedSection == null) {
+                    if (!failOpenOnMissing) {
+                        return false;
+                    }
+                } else if (cachedSection.isOpaque(blockX & 15, blockY & 15, blockZ & 15)) {
+                    return false;
+                }
             }
 
             if (maxX < maxY && maxX < maxZ) {
@@ -236,11 +489,8 @@ public final class OcclusionEngine {
                 maxZ += deltaZ;
             }
 
-            if (travelled > rayLength) {
-                return true;
-            }
-            if (!snapshot.contains(blockX, blockY, blockZ)) {
-                // Outside the captured volume: we cannot prove an obstruction, so allow sight.
+            // [FIX] Tham số t (travelled) được chuẩn hóa trong [0.0, 1.0], KHÔNG phải [0, rayLength]!
+            if (travelled >= 1.0D) {
                 return true;
             }
         }
@@ -248,33 +498,84 @@ public final class OcclusionEngine {
     }
 
     /**
-     * Computes the distance along the ray to the first voxel boundary.
+     * Kiểm tra trực tiếp 1 voxel từ cache snapshot (an toàn gọi từ Netty/worker thread).
      */
-    private static double boundaryDistance(double origin, int block, int step, double delta) {
-        if (step > 0) {
-            return ((block + 1) - origin) * delta;
+    public boolean isOpaqueAt(UUID worldId, int blockX, int blockY, int blockZ, boolean defaultIfMissing) {
+        SectionSnapshot section = sections.get(new SectionKey(worldId, blockX >> 4, blockY >> 4, blockZ >> 4));
+        if (section == null) {
+            return defaultIfMissing;
         }
-        if (step < 0) {
-            return (origin - block) * delta;
-        }
-        return Double.MAX_VALUE;
+        return section.isOpaque(blockX & 15, blockY & 15, blockZ & 15);
     }
 
-    /**
-     * Fast floor for positive and negative values.
-     */
     private static int floor(double value) {
         int casted = (int) value;
         return (value < casted) ? casted - 1 : casted;
     }
 
     /* ------------------------------------------------------------------ */
-    /* Lifecycle                                                           */
+    /* Opacity classification                                              */
     /* ------------------------------------------------------------------ */
 
     /**
-     * Shuts the worker pool down.
+     * [FIX] Phân loại chính xác độ che khuất có xét {@code BlockData} cho double slab và cửa đặc.
      */
+    private static boolean isBlockOpaque(ChunkSnapshot chunkSnapshot, Material material,
+                                         int localX, int worldY, int localZ) {
+        if (material == null || material.isAir()) {
+            return false;
+        }
+        String name = material.name();
+        if (name.endsWith("_SLAB")) {
+            BlockData data = chunkSnapshot.getBlockData(localX, worldY, localZ);
+            return (data instanceof Slab slab) && slab.getType() == Slab.Type.DOUBLE;
+        }
+        if (SOLID_WINDOWLESS_DOORS.contains(name)) {
+            BlockData data = chunkSnapshot.getBlockData(localX, worldY, localZ);
+            return (data instanceof Openable openable) && !openable.isOpen();
+        }
+        return isAlwaysOccluding(material);
+    }
+
+    /**
+     * [FIX] Dùng {@link Material#isOccluding()} làm nguồn sự thật duy nhất (thay cho endsWith lỗi
+     * thời bỏ sót GLASS, IRON_BARS, BARRIER, COPPER_GRATE, ICE, HONEY_BLOCK, SLIME_BLOCK...).
+     */
+    public static boolean isAlwaysOccluding(Material material) {
+        if (material == null || material.isAir()) {
+            return false;
+        }
+        Boolean cached = OCCLUDING_CACHE.get(material);
+        if (cached != null) {
+            return cached;
+        }
+        boolean opaque = computeAlwaysOccluding(material);
+        OCCLUDING_CACHE.put(material, opaque);
+        return opaque;
+    }
+
+    private static boolean computeAlwaysOccluding(Material material) {
+        if (!material.isOccluding()) {
+            return false;
+        }
+        String name = material.name();
+        if (FORCED_TRANSPARENT_NAMES.contains(name)) {
+            return false;
+        }
+        return !name.endsWith("_GLASS")
+                && !name.endsWith("_GLASS_PANE")
+                && !name.contains("LEAVES");
+    }
+
+    /** Giữ tương thích phương thức cũ. */
+    static byte classify(Material material) {
+        return isAlwaysOccluding(material) ? OPAQUE : TRANSPARENT;
+    }
+
+    /* ------------------------------------------------------------------ */
+    /* Lifecycle & stats                                                   */
+    /* ------------------------------------------------------------------ */
+
     public void shutdown() {
         workers.shutdown();
         try {
@@ -285,13 +586,9 @@ public final class OcclusionEngine {
             workers.shutdownNow();
             Thread.currentThread().interrupt();
         }
-        snapshots.clear();
-        chunkCache.clear();
+        clearSnapshots();
     }
 
-    /**
-     * Submits a task to the worker pool.
-     */
     public void submitRefresh(Runnable task) {
         if (task == null || workers.isShutdown()) {
             return;
@@ -299,171 +596,58 @@ public final class OcclusionEngine {
         try {
             workers.execute(task);
         } catch (RejectedExecutionException ignored) {
-            // Pool is shutting down; dropping the task is acceptable.
+            // Đang tắt plugin.
         }
     }
 
-    /**
-     * Exposes the cache for the packet layer.
-     */
     public VisibilityCache getCache() {
         return cache;
     }
 
+    public int getCachedSectionCount() {
+        return sections.size();
+    }
+
+    public int getDirtySectionCount() {
+        return dirtySections.size();
+    }
+
     /* ------------------------------------------------------------------ */
-    /* Snapshot implementation                                              */
+    /* Internal snapshot & key types                                       */
     /* ------------------------------------------------------------------ */
 
-    /**
-     * Immutable block snapshot around one observer.
-     */
-    public static final class Snapshot {
+    /** Bitset bất biến 16x16x16 (512 byte khi không đồng nhất, 0 byte khi uniform). */
+    private static final class SectionSnapshot {
+        private final long[] opaqueBits;
+        private final boolean uniformOpaque;
+        volatile long lastAccessMillis;
 
-        private final UUID owner;
-        private final UUID worldId;
-        private final int originX;
-        private final int originY;
-        private final int originZ;
-        private final byte[] blocks;
-        private final long capturedAt;
-
-        Snapshot(UUID owner, UUID worldId, int originX, int originY, int originZ,
-                 byte[] blocks, long capturedAt) {
-            this.owner = owner;
-            this.worldId = worldId;
-            this.originX = originX;
-            this.originY = originY;
-            this.originZ = originZ;
-            this.blocks = blocks;
-            this.capturedAt = capturedAt;
+        SectionSnapshot(long[] opaqueBits, boolean uniformOpaque, long now) {
+            this.opaqueBits = opaqueBits;
+            this.uniformOpaque = uniformOpaque;
+            this.lastAccessMillis = now;
         }
 
-        /**
-         * Captures a snapshot of the world around the given location.
-         *
-         * <p><b>Must be called from the main server thread.</b></p>
-         */
-        static Snapshot capture(UUID owner, World world, Location loc,
-                                Map<ChunkKey, ChunkSnapshot> chunkCache) {
-            int baseX = loc.getBlockX();
-            int baseY = loc.getBlockY();
-            int baseZ = loc.getBlockZ();
+        static SectionSnapshot uniform(boolean opaque, long now) {
+            return new SectionSnapshot(null, opaque, now);
+        }
 
-            int originX = baseX - SNAPSHOT_RADIUS;
-            int originY = baseY - SNAPSHOT_HEIGHT;
-            int originZ = baseZ - SNAPSHOT_RADIUS;
-
-            byte[] blocks = new byte[SNAPSHOT_WIDTH * SNAPSHOT_LENGTH * SNAPSHOT_VERTICAL];
-
-            int index = 0;
-            for (int y = 0; y < SNAPSHOT_VERTICAL; y++) {
-                for (int z = 0; z < SNAPSHOT_LENGTH; z++) {
-                    int worldZ = originZ + z;
-                    int chunkZ = worldZ >> 4;
-                    int localZ = worldZ & 15;
-
-                    for (int x = 0; x < SNAPSHOT_WIDTH; x++) {
-                        int worldX = originX + x;
-                        int chunkX = worldX >> 4;
-                        int localX = worldX & 15;
-
-                        ChunkSnapshot chunk = chunkSnapshot(world, chunkX, chunkZ, chunkCache);
-                        if (chunk == null) {
-                            // The chunk is not loaded: we cannot prove an obstruction here.
-                            blocks[index++] = TRANSPARENT;
-                            continue;
-                        }
-                        Material material = chunk.getBlockType(localX, originY + y, localZ);
-                        blocks[index++] = classify(material);
-                    }
-                }
+        boolean isOpaque(int lx, int ly, int lz) {
+            if (opaqueBits == null) {
+                return uniformOpaque;
             }
-
-            return new Snapshot(owner, world.getUID(), originX, originY, originZ,
-                    blocks, System.currentTimeMillis());
-        }
-
-        /**
-         * Obtains the chunk snapshot for the given chunk coordinates, using the shared cache.
-         */
-        private static ChunkSnapshot chunkSnapshot(World world, int chunkX, int chunkZ,
-                                                   Map<ChunkKey, ChunkSnapshot> chunkCache) {
-            ChunkKey key = new ChunkKey(world.getUID(), chunkX, chunkZ);
-            ChunkSnapshot cached = chunkCache.get(key);
-            if (cached != null) {
-                return cached;
-            }
-            if (!world.isChunkLoaded(chunkX, chunkZ)) {
-                return null;
-            }
-            Chunk chunk = world.getChunkAt(chunkX, chunkZ);
-            // includeMaxblocky = false, includeBiome = false: only block data is needed.
-            ChunkSnapshot snapshot = chunk.getChunkSnapshot(false, false, false);
-            chunkCache.put(key, snapshot);
-            return snapshot;
-        }
-
-        public UUID getOwner() {
-            return owner;
-        }
-
-        public UUID getWorldId() {
-            return worldId;
-        }
-
-        public long getCapturedAt() {
-            return capturedAt;
-        }
-
-        /**
-         * @return the block classification at the given world coordinates, or {@code TRANSPARENT}
-         *         when the coordinates fall outside the snapshot
-         */
-        public byte get(int x, int y, int z) {
-            int index = index(x, y, z);
-            if (index < 0) {
-                return TRANSPARENT;
-            }
-            return blocks[index];
-        }
-
-        /**
-         * @return {@code true} when the coordinates lie inside the captured volume
-         */
-        public boolean contains(int x, int y, int z) {
-            return index(x, y, z) >= 0;
-        }
-
-        private int index(int x, int y, int z) {
-            int localX = x - originX;
-            int localY = y - originY;
-            int localZ = z - originZ;
-            if (localX < 0 || localX >= SNAPSHOT_WIDTH
-                    || localY < 0 || localY >= SNAPSHOT_VERTICAL
-                    || localZ < 0 || localZ >= SNAPSHOT_LENGTH) {
-                return -1;
-            }
-            return ((localY * SNAPSHOT_LENGTH) + localZ) * SNAPSHOT_WIDTH + localX;
-        }
-
-        /**
-         * Upper bound of ray steps within the snapshot volume.
-         */
-        int maxSteps() {
-            return (SNAPSHOT_WIDTH + SNAPSHOT_LENGTH + SNAPSHOT_VERTICAL) * 2;
+            int bitIndex = (ly << 8) | (lz << 4) | lx;
+            return (opaqueBits[bitIndex >>> 6] & (1L << (bitIndex & 63))) != 0L;
         }
     }
 
-    /**
-     * Key identifying a chunk snapshot inside the shared per-round cache.
-     */
-    private static final class ChunkKey {
-        private final UUID worldId;
-        private final int chunkX;
-        private final int chunkZ;
+    public static final class ChunkKey {
+        public final UUID worldId;
+        public final int chunkX;
+        public final int chunkZ;
         private final int hash;
 
-        ChunkKey(UUID worldId, int chunkX, int chunkZ) {
+        public ChunkKey(UUID worldId, int chunkX, int chunkZ) {
             this.worldId = worldId;
             this.chunkX = chunkX;
             this.chunkZ = chunkZ;
@@ -487,62 +671,42 @@ public final class OcclusionEngine {
         }
     }
 
-    /**
-     * Classifies a material into the raytracer's opacity categories.
-     *
-     * <p>Glass, leaves, fences, iron bars and open doors are treated as {@code SEMI_TRANSPARENT}:
-     * they do not count as a solid wall, so an entity behind them stays visible. This mirrors
-     * how vanilla renders these blocks and avoids the "entity pops in when standing behind
-     * glass" behaviour that would otherwise be an instant cheat tell.</p>
-     *
-     * <p>The result is cached per material, because this runs tens of thousands of times per
-     * tick.</p>
-     */
-    static byte classify(Material material) {
-        if (material == null || material == Material.AIR || material == Material.CAVE_AIR
-                || material == Material.VOID_AIR) {
-            return TRANSPARENT;
-        }
-        Byte cached = CLASSIFICATION_CACHE.get(material);
-        if (cached != null) {
-            return cached;
-        }
-        byte result = computeClassification(material);
-        CLASSIFICATION_CACHE.put(material, result);
-        return result;
-    }
+    private static final class SectionKey {
+        final UUID worldId;
+        final int chunkX;
+        final int sectionY;
+        final int chunkZ;
+        private final int hash;
 
-    /**
-     * Computes the classification of a material without caching it.
-     */
-    private static byte computeClassification(Material material) {
-        if (!material.isSolid()) {
-            return TRANSPARENT;
+        SectionKey(UUID worldId, int chunkX, int sectionY, int chunkZ) {
+            this.worldId = worldId;
+            this.chunkX = chunkX;
+            this.sectionY = sectionY;
+            this.chunkZ = chunkZ;
+            int h = worldId.hashCode();
+            h = (31 * h) + chunkX;
+            h = (31 * h) + sectionY;
+            h = (31 * h) + chunkZ;
+            this.hash = h;
         }
-        String name = material.name();
-        // Semi transparent families.
-        if (name.endsWith("_GLASS") || name.endsWith("_GLASS_PANE") || name.contains("LEAVES")
-                || name.endsWith("FENCE") || name.endsWith("FENCE_GATE") || name.endsWith("WALL")
-                || name.endsWith("BAR") || name.endsWith("DOOR") || name.endsWith("TRAPDOOR")
-                || name.endsWith("BUTTON") || name.endsWith("RAIL") || name.endsWith("STAIRS")
-                || name.endsWith("SLAB") || name.endsWith("SIGN") || name.endsWith("LADDER")
-                || name.endsWith("GATE") || name.endsWith("CHEST") || name.endsWith("SHULKER")
-                || name.endsWith("BED") || name.endsWith("FLOWER") || name.endsWith("SAPLING")
-                || name.endsWith("CARROT") || name.endsWith("POTATO") || name.endsWith("DEAD_BUSH")
-                || name.endsWith("TORCH") || name.endsWith("LANTERN") || name.endsWith("WEB")
-                || name.endsWith("VINE") || name.endsWith("LILY_PAD")) {
-            return SEMI_TRANSPARENT;
-        }
-        return OPAQUE;
-    }
 
-    /**
-     * Classifies a live block. Retained for callers that hold a {@link Block} reference.
-     */
-    static byte classify(Block block) {
-        if (block == null) {
-            return TRANSPARENT;
+        @Override
+        public boolean equals(Object other) {
+            if (this == other) {
+                return true;
+            }
+            if (!(other instanceof SectionKey key)) {
+                return false;
+            }
+            return chunkX == key.chunkX
+                    && sectionY == key.sectionY
+                    && chunkZ == key.chunkZ
+                    && worldId.equals(key.worldId);
         }
-        return classify(block.getType());
+
+        @Override
+        public int hashCode() {
+            return hash;
+        }
     }
 }

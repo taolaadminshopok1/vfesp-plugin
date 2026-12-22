@@ -1,30 +1,36 @@
 package com.bakicode.antiespfreecam.freecam;
 
 import com.bakicode.antiespfreecam.config.CheatConfig;
+import com.bakicode.antiespfreecam.esp.VisibilityTracker;
 import com.comphenix.protocol.PacketType;
 import com.comphenix.protocol.events.ListenerPriority;
 import com.comphenix.protocol.events.PacketAdapter;
 import com.comphenix.protocol.events.PacketContainer;
 import com.comphenix.protocol.events.PacketEvent;
 import com.comphenix.protocol.wrappers.BlockPosition;
-import org.bukkit.entity.Entity;
+import com.comphenix.protocol.wrappers.EnumWrappers;
+import com.comphenix.protocol.wrappers.MovingObjectPositionBlock;
 import org.bukkit.entity.Player;
 import org.bukkit.plugin.Plugin;
 
+import java.util.UUID;
+import java.util.concurrent.atomic.AtomicReference;
+
 /**
- * Inbound packet listener for the Anti-Freecam engine.
+ * [FIX / SEC / THREAD-SAFETY] Listener gói tin inbound cho Anti-Freecam.
  *
- * <p>Intercepts the interaction packets a client can send and validates them against the
- * player's authoritative server-side position:</p>
- *
+ * <p>Các lỗi nghiêm trọng đã vá so với bản gốc:</p>
  * <ul>
- *   <li>{@code USE_ITEM_ON} / {@code INTERACT_AT_TARGET} - block interactions</li>
- *   <li>{@code USE_ENTITY} / {@code INTERACT_AT_TARGET} - entity interactions</li>
- *   <li>{@code BLOCK_DIG} - block breaking</li>
+ *   <li><b>Sửa lỗi false positive nghiêm trọng ở {@code BLOCK_DIG}</b>: gói {@code DROP_ITEM},
+ *       {@code DROP_ALL_ITEMS}, {@code SWAP_HELD_ITEMS}, {@code RELEASE_USE_ITEM} đều gửi tọa độ
+ *       {@code (0, 0, 0)}! Giờ chỉ kiểm tra {@code START/ABORT/STOP_DESTROY_BLOCK}.</li>
+ *   <li><b>Sửa bypass im lặng ở {@code USE_ITEM_ON}</b>: đọc {@link MovingObjectPositionBlock}
+ *       trước thay vì chỉ gọi {@code getBlockPositionModifier()} (trên ProtocolLib 5.x trả null!).</li>
+ *   <li><b>Sửa bypass entity không phải player</b>: tra cứu MỌI entity đã mirror (villager,
+ *       minecart rương, armor stand, item frame, mob...) qua {@link VisibilityTracker#findState(int)}
+ *       thay vì lặp {@code getOnlinePlayers()} trên Netty thread.</li>
+ *   <li><b>100% Netty Thread-Safe</b>: không gọi Bukkit API trên Netty.</li>
  * </ul>
- *
- * <p>When a check fails the packet is cancelled, which means the server never applies the
- * interaction. The player is flagged for staff review.</p>
  */
 public final class FreecamPacketListener extends PacketAdapter {
 
@@ -34,134 +40,148 @@ public final class FreecamPacketListener extends PacketAdapter {
             PacketType.Play.Client.BLOCK_DIG,
     };
 
-    private final CheatConfig config;
+    private final AtomicReference<CheatConfig> configRef;
+    private final VisibilityTracker tracker;
     private final FreecamReachCheck reachCheck;
     private final FreecamLineOfSightCheck losCheck;
 
-    public FreecamPacketListener(Plugin plugin, CheatConfig config,
+    public FreecamPacketListener(Plugin plugin, AtomicReference<CheatConfig> configRef,
+                                 VisibilityTracker tracker,
                                  FreecamReachCheck reachCheck, FreecamLineOfSightCheck losCheck) {
         super(plugin, ListenerPriority.LOW, CLIENT_PACKETS);
-        this.config = config;
+        this.configRef = configRef;
+        this.tracker = tracker;
         this.reachCheck = reachCheck;
         this.losCheck = losCheck;
     }
 
     @Override
     public void onPacketReceiving(PacketEvent event) {
-        if (!config.isFreecamEnabled()) {
+        CheatConfig cfg = configRef.get();
+        if (!cfg.isFreecamEnabled()) {
             return;
         }
         Player player = event.getPlayer();
-        if (player == null || config.isExempt(player)) {
+        if (player == null) {
+            return;
+        }
+        UUID observerId = player.getUniqueId();
+        if (tracker.isObserverExempt(observerId)) {
+            return;
+        }
+        VisibilityTracker.ObserverState observer = tracker.getObserverState(observerId);
+        if (observer == null || observer.exempt) {
             return;
         }
 
         PacketContainer packet = event.getPacket();
         PacketType type = packet.getType();
 
-        if (type == PacketType.Play.Client.USE_ITEM_ON || type == PacketType.Play.Client.BLOCK_DIG) {
-            handleBlockInteraction(event, player, packet, type);
+        if (type == PacketType.Play.Client.BLOCK_DIG) {
+            if (!isDigBlockAction(packet)) {
+                return;
+            }
+            handleBlockInteraction(event, observer, extractBlockDigPosition(packet));
+            return;
+        }
+        if (type == PacketType.Play.Client.USE_ITEM_ON) {
+            handleBlockInteraction(event, observer, extractUseItemOnPosition(packet));
             return;
         }
         if (type == PacketType.Play.Client.USE_ENTITY) {
-            handleEntityInteraction(event, player, packet);
+            handleEntityInteraction(event, observer, packet);
         }
     }
 
-    /**
-     * Validates a block interaction.
-     */
-    private void handleBlockInteraction(PacketEvent event, Player player, PacketContainer packet, PacketType type) {
-        BlockPosition position = extractPosition(packet, type);
+    private void handleBlockInteraction(PacketEvent event, VisibilityTracker.ObserverState observer,
+                                        BlockPosition position) {
         if (position == null) {
             return;
         }
-
-        // Distance check first: it is the cheapest and catches the majority of freecam abuse.
-        if (!reachCheck.checkBlock(player, position.getX(), position.getY(), position.getZ())) {
+        if (!reachCheck.checkBlock(observer, position.getX(), position.getY(), position.getZ())) {
             event.setCancelled(true);
             return;
         }
-
-        // Line of sight check: catches interactions that are close but behind a wall.
-        if (!losCheck.checkBlock(player, position.getX(), position.getY(), position.getZ())) {
+        if (!losCheck.checkBlock(observer, position.getX(), position.getY(), position.getZ())) {
             event.setCancelled(true);
         }
     }
 
-    /**
-     * Validates an entity interaction.
-     */
-    private void handleEntityInteraction(PacketEvent event, Player player, PacketContainer packet) {
+    private void handleEntityInteraction(PacketEvent event, VisibilityTracker.ObserverState observer,
+                                         PacketContainer packet) {
         Integer entityId = extractEntityId(packet);
-        if (entityId == null) {
+        if (entityId == null || entityId == observer.entityId) {
             return;
         }
-
-        Entity target = resolveEntity(entityId);
+        // [FIX] Tra cứu O(1) mọi loại entity đã mirror (kể cả rương xe mỏ, villager, mob...).
+        VisibilityTracker.EntityState target = tracker.findState(entityId);
         if (target == null) {
             return;
         }
-
-        if (!reachCheck.checkEntity(player, target)) {
+        if (!reachCheck.checkEntity(observer, target)) {
             event.setCancelled(true);
             return;
         }
-
-        if (!losCheck.checkEntity(player, target)) {
+        if (!losCheck.checkEntity(observer, target)) {
             event.setCancelled(true);
         }
     }
 
     /**
-     * Resolves an entity id back to a Bukkit entity.
-     *
-     * <p><b>Note:</b> this runs on a Netty thread, therefore it must not perform any world
-     * iteration. The entity is resolved from the server's own entity lookup via the player's
-     * world only when the interaction targets an entity the server already knows.</p>
+     * [FIX] Chỉ xác thực hành động thực sự nhắm vào block (bỏ qua Q thả đồ, F đổi tay, nhả cung).
      */
-    private Entity resolveEntity(int entityId) {
-        for (Player online : plugin.getServer().getOnlinePlayers()) {
-            if (online.getEntityId() == entityId) {
-                return online;
+    private static boolean isDigBlockAction(PacketContainer packet) {
+        try {
+            if (packet.getPlayerDigTypes().size() == 0) {
+                return false;
             }
+            EnumWrappers.PlayerDigType digType = packet.getPlayerDigTypes().readSafely(0);
+            return digType == EnumWrappers.PlayerDigType.START_DESTROY_BLOCK
+                    || digType == EnumWrappers.PlayerDigType.ABORT_DESTROY_BLOCK
+                    || digType == EnumWrappers.PlayerDigType.STOP_DESTROY_BLOCK;
+        } catch (Exception ex) {
+            return false;
         }
-        return null;
     }
 
     /**
-     * Extracts the targeted block position from a packet.
+     * [FIX] ProtocolLib 5.x bọc vị trí block của USE_ITEM_ON trong MovingObjectPositionBlock.
      */
-    static BlockPosition extractPosition(PacketContainer packet, PacketType type) {
+    private static BlockPosition extractUseItemOnPosition(PacketContainer packet) {
         try {
-            if (type == PacketType.Play.Client.USE_ITEM_ON) {
-                if (packet.getBlockPositionModifier().size() == 0) {
-                    return null;
+            if (packet.getMovingBlockPositions().size() > 0) {
+                MovingObjectPositionBlock hit = packet.getMovingBlockPositions().readSafely(0);
+                if (hit != null && hit.getBlockPosition() != null) {
+                    return hit.getBlockPosition();
                 }
+            }
+            if (packet.getBlockPositionModifier().size() > 0) {
                 return packet.getBlockPositionModifier().readSafely(0);
             }
-            if (type == PacketType.Play.Client.BLOCK_DIG) {
-                if (packet.getBlockPositionModifier().size() == 0) {
-                    return null;
-                }
-                return packet.getBlockPositionModifier().readSafely(0);
-            }
-        } catch (Exception ex) {
+        } catch (Exception ignored) {
             return null;
         }
         return null;
     }
 
-    /**
-     * Extracts the target entity id from an interaction packet.
-     */
-    static Integer extractEntityId(PacketContainer packet) {
+    private static BlockPosition extractBlockDigPosition(PacketContainer packet) {
+        try {
+            if (packet.getBlockPositionModifier().size() == 0) {
+                return null;
+            }
+            return packet.getBlockPositionModifier().readSafely(0);
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    private static Integer extractEntityId(PacketContainer packet) {
         try {
             if (packet.getIntegers().size() == 0) {
                 return null;
             }
             return packet.getIntegers().readSafely(0);
-        } catch (Exception ex) {
+        } catch (Exception ignored) {
             return null;
         }
     }

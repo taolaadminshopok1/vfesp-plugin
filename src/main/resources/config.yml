@@ -1,62 +1,85 @@
-# AntiESPFreecam configuration
+# AntiESPFreecam configuration (Hardened & TPS-Optimized for Paper/Purpur 1.20.2 - 1.21.x)
 #
-# The Anti-ESP engine removes entities and containers from the client's world when the
-# observer has no line of sight to them. Because the client never receives the packets,
-# client-side ESP, tracers, chams and glow have nothing left to render.
-#
-# The Anti-Freecam engine validates every interaction against the player's authoritative
-# server-side position, so a detached camera cannot reach through walls.
+# Lưu ý cho Ore X-Ray / Base-Finder qua block palette:
+# Chunk buffer (PalettedContainer) vẫn chứa block state (chest/ore/shulker). Hãy bật kèm
+# Paper built-in Anti-Xray (config/paper-world-defaults.yml -> anti-xray.enabled: true,
+# engine-mode: 2 hoặc 3) để che giấu block state thô trong chunk data.
 
 esp:
-  # Master switch for the Anti-ESP engine.
+  # Bật/tắt toàn bộ engine Anti-ESP.
   enabled: true
-  # Hide other players that are not visible.
+  # Ẩn người chơi bị che khuất.
   hide-players: true
-  # Hide hostile and passive mobs that are not visible.
+  # Ẩn mob (hostile/passive) bị che khuất.
   hide-mobs: true
-  # Hide chests, shulkers and other containers that are not visible.
+  # [NEW] Ẩn vật phẩm rơi (Item ESP) bị che khuất. Mặc định false để giảm tải nếu server farm lớn.
+  hide-items: false
+  # Ẩn gói tin container (BLOCK_ACTION, TILE_ENTITY_DATA) bị che khuất.
   hide-containers: true
-  # Targets at or below this distance (in blocks) are always visible. This preserves the
-  # legitimate "peek around a corner" advantage and avoids pop-in artefacts.
-  always-visible-distance: 2.5
-  # Targets at or beyond this distance (in blocks) are always hidden. This bounds the
-  # raytracing cost and defeats long-range radar ESP.
+  # [NEW] Lọc rò rỉ tọa độ qua âm thanh/hiệu ứng/particle phía sau tường (Sound ESP).
+  filter-audio-particles: true
+  # [NEW] Khoảng cách tối thiểu luôn cho nghe âm thanh/event dù bị tường che (giữ UX PvP).
+  audio-always-visible-distance: 6.0
+  # [NEW] Xóa trường NBT nhạy cảm (additionalData: Items/Lock/CustomName) của container bị che
+  # trong MAP_CHUNK. An toàn hơn việc xóa hẳn BlockEntityInfo (không gây lỗi tàng hình rương).
+  filter-chunk-block-entities: true
+  # Khoảng cách (<=) luôn hiển thị entity (bảo toàn lợi thế peek góc gần & chống pop-in PvP).
+  always-visible-distance: 3.0
+  # Khoảng cách (>=) luôn ẩn entity (chặn Radar ESP tầm xa).
   always-hidden-distance: 48.0
-  # Time-to-live of a cached visibility verdict in milliseconds.
-  cache-ttl-millis: 100
-  # Number of dedicated raytrace worker threads. The main thread never raytraces.
+  # [NEW] Vùng trễ khoảng cách (blocks): ẩn tại max+hysteresis, hiện lại tại max (chống nhấp nháy).
+  distance-hysteresis: 2.0
+  # [NEW] Số tick liên tiếp phải bị khuất trước khi hủy entity (0 = ẩn ngay, 2 = ~100ms chống flicker).
+  # Lưu ý: chuyển từ ẨN -> HIỆN luôn diễn ra tức thì (0 tick delay).
+  hide-debounce-ticks: 2
+  # [NEW] Số chunk section 16x16x16 tối đa được chụp snapshot mỗi tick khi có thay đổi block lớn (TNT).
+  max-section-captures-per-tick: 64
+  # [NEW] Thời gian (giây) giữ cache chunk section chưa được truy cập trước khi giải phóng RAM.
+  snapshot-stale-cleanup-seconds: 30
+  # Số luồng worker chạy Async DDA raytrace. Main thread không bao giờ raytrace.
   raytrace-threads: 2
-  # Minimum time between two raytraces of the same observer/target pair, in milliseconds.
+  # Chu kỳ tối thiểu giữa 2 lần raytrace cho mục tiêu ở phía trước tầm nhìn (ms).
   min-trace-interval-millis: 50
-  # Send an explicit ENTITY_DESTROY packet when an entity becomes hidden, so the client
-  # drops the entity from its memory instead of keeping a stale copy.
+  # [NEW] Chu kỳ raytrace cho mục tiêu sau lưng (ms) — giảm CPU mà vẫn an toàn khi dùng F5/xoay nhanh.
+  rear-trace-interval-millis: 150
+  # [NEW] Bù độ trễ anti-pop-in theo vận tốc + ping (giới hạn ping tối đa để chống fake-lag exploit).
+  prediction-max-ping-ms: 200
+  prediction-multiplier: 1.0
+  prediction-max-padding: 1.5
+  # Gửi ENTITY_DESTROY qua hideEntity() khi ẩn để client xóa hẳn entity khỏi bộ nhớ.
   send-explicit-destroy: true
-  # Maximum number of entities mirrored per observer.
+  # Số entity tối đa xử lý theo dõi cho mỗi người quan sát (ưu tiên gần nhất trước).
   max-tracked-entities-per-observer: 512
+  # Giữ tương thích config cũ (hiện trạng thái mong muốn được đọc trực tiếp từ desired map).
+  cache-ttl-millis: 100
 
 freecam:
-  # Master switch for the Anti-Freecam engine.
+  # Bật/tắt engine Anti-Freecam.
   enabled: true
-  # Maximum interaction distance in Survival mode, measured from the true server-side eye.
+  # Tầm tương tác mặc định chế độ Survival (sẽ ưu tiên Attribute 1.20.5+/1.21 nếu có).
   survival-reach: 4.5
-  # Maximum interaction distance in Creative and Spectator mode.
+  # Tầm tương tác mặc định chế độ Creative / Spectator.
   creative-reach: 5.2
-  # Cancel interactions that are blocked by a solid opaque block.
+  # [NEW] Độ nới nhỏ (blocks) bù sai số ping/chuyển động khi kiểm tra reach trên server lag.
+  reach-tolerance: 0.45
+  # Hủy tương tác xuyên qua khối đặc không trong suốt.
   cancel-through-walls: true
-  # Cancel interactions that exceed the maximum reach.
+  # Hủy tương tác vượt quá tầm với thực tế từ mắt phía server.
   cancel-out-of-reach: true
-  # Flag players that trigger a check.
+  # Ghi nhận vi phạm khi phát hiện freecam reach/phase.
   flag-on-violation: true
-  # Number of violations before staff are alerted.
+  # Số lần vi phạm trước khi cảnh báo staff.
   violation-threshold: 3
-  # Send an alert to staff members holding antiespfreecam.alerts.
+  # [NEW] Thời gian (giây) tự giảm bộ đếm vi phạm để tránh false positive cộng dồn theo giờ.
+  violation-decay-seconds: 30
+  # Gửi cảnh báo cho staff có quyền antiespfreecam.alerts.
   alert-staff: true
 
 exempt:
-  # Player UUIDs that are exempt from every check.
+  # Danh sách UUID được miễn toàn bộ kiểm tra.
   players: []
-  # Permissions that exempt a player from every check.
+  # Danh sách quyền miễn kiểm tra (chỉ đọc trên Main Thread, cache sang Netty an toàn).
   permissions:
     - antiespfreecam.bypass
-  # Worlds in which the checks are disabled.
+  # Danh sách world tắt toàn bộ kiểm tra.
   blocked-worlds: []

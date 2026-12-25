@@ -1,26 +1,34 @@
 package com.bakicode.antiespfreecam;
 
+import com.bakicode.antiespfreecam.bridge.PacketEventsGuard;
+import com.bakicode.antiespfreecam.command.VfespCommand;
 import com.bakicode.antiespfreecam.config.CheatConfig;
+import com.bakicode.antiespfreecam.esp.BlockOpacityClassifier;
 import com.bakicode.antiespfreecam.esp.OcclusionEngine;
 import com.bakicode.antiespfreecam.esp.PacketHider;
 import com.bakicode.antiespfreecam.esp.RehydrationHandler;
 import com.bakicode.antiespfreecam.esp.VisibilityCache;
 import com.bakicode.antiespfreecam.esp.VisibilityTracker;
+import com.bakicode.antiespfreecam.esp.WorldBlockCache;
+import com.bakicode.antiespfreecam.freecam.FreecamAlertManager;
 import com.bakicode.antiespfreecam.freecam.FreecamLineOfSightCheck;
 import com.bakicode.antiespfreecam.freecam.FreecamPacketListener;
 import com.bakicode.antiespfreecam.freecam.FreecamReachCheck;
-import com.comphenix.protocol.ProtocolLibrary;
-import com.comphenix.protocol.ProtocolManager;
 import com.destroystokyo.paper.event.entity.EntityRemoveFromWorldEvent;
+import com.github.retrooper.packetevents.event.PacketListenerPriority;
 import org.bukkit.block.Block;
 import org.bukkit.block.BlockFace;
-import org.bukkit.command.Command;
-import org.bukkit.command.CommandSender;
+import org.bukkit.command.PluginCommand;
+import org.bukkit.entity.AreaEffectCloud;
+import org.bukkit.entity.Entity;
 import org.bukkit.entity.Player;
+import org.bukkit.entity.Projectile;
+import org.bukkit.entity.TNTPrimed;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
 import org.bukkit.event.block.BlockBreakEvent;
+import org.bukkit.event.block.BlockBurnEvent;
 import org.bukkit.event.block.BlockExplodeEvent;
 import org.bukkit.event.block.BlockFadeEvent;
 import org.bukkit.event.block.BlockFormEvent;
@@ -33,6 +41,7 @@ import org.bukkit.event.block.BlockRedstoneEvent;
 import org.bukkit.event.block.BlockSpreadEvent;
 import org.bukkit.event.block.LeavesDecayEvent;
 import org.bukkit.event.entity.EntityChangeBlockEvent;
+import org.bukkit.event.entity.EntityDamageByEntityEvent;
 import org.bukkit.event.entity.EntityDeathEvent;
 import org.bukkit.event.entity.EntityExplodeEvent;
 import org.bukkit.event.player.PlayerChangedWorldEvent;
@@ -43,41 +52,40 @@ import org.bukkit.event.player.PlayerRespawnEvent;
 import org.bukkit.event.player.PlayerTeleportEvent;
 import org.bukkit.event.world.ChunkUnloadEvent;
 import org.bukkit.event.world.WorldUnloadEvent;
+import org.bukkit.plugin.PluginManager;
 import org.bukkit.plugin.java.JavaPlugin;
+import org.bukkit.projectiles.ProjectileSource;
 import org.bukkit.scheduler.BukkitTask;
 
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
- * [PERF / SEC / FIX] Anti-ESP / Anti-Freecam plugin entry point (Paper / Purpur 1.20.2 - 1.21.x).
+ * AntiESPFreecam v2.0.0 — Zero-GC PacketEvents 2.x Anti-ESP and Anti-Freecam plugin for
+ * Paper/Purpur 1.21.x (Java 21).
  *
- * <p>Cải tiến chính so với bản gốc:</p>
- * <ul>
- *   <li>Dùng {@link AtomicReference}&lt;{@link CheatConfig}&gt; giúp {@code /antiespfreecam reload}
- *       áp dụng ngay cho MỌI thành phần (bản cũ chỉ đổi field ở class chính!).</li>
- *   <li>Cài đặt đầy đủ lệnh {@code /antiespfreecam <reload|status>} đã khai báo trong plugin.yml.</li>
- *   <li>Thay thế quét kép mỗi tick bằng {@link VisibilityTracker#tickAll} (Spatial Grid theo chunk
- *       + dirty chunk-section invalidation theo sự kiện block/piston/nổ/unload).</li>
- *   <li>Sửa lỗi {@code onWorldChange} xóa toàn bộ dữ liệu của MỌI người chơi trên server khi 1
- *       người đổi world.</li>
- *   <li>Lưu ý Folia: plugin hiện dùng {@code BukkitScheduler} (chưa bật {@code folia-supported: true});
- *       để chạy trên Folia cần chuyển tick loop sang {@code EntityScheduler} / {@code RegionScheduler}
- *       và dọn cache trên {@code AsyncScheduler}.</li>
- * </ul>
+ * <p>Uses PacketEvents strictly as an external dependency: never invokes
+ * {@code PacketEvents.setAPI()}, {@code load()}, {@code init()}, or {@code terminate()}.</p>
  */
 public final class AntiESPFreecam extends JavaPlugin implements Listener {
 
+    private static final BlockFace[] CARDINAL_FACES = {
+            BlockFace.NORTH, BlockFace.SOUTH, BlockFace.EAST, BlockFace.WEST, BlockFace.UP, BlockFace.DOWN
+    };
+
     private final AtomicReference<CheatConfig> configRef = new AtomicReference<>();
+    private PacketEventsGuard packetEventsGuard;
     private VisibilityTracker tracker;
     private PacketHider packetHider;
     private RehydrationHandler rehydrationHandler;
+    private FreecamAlertManager alertManager;
     private FreecamReachCheck reachCheck;
     private FreecamLineOfSightCheck lineOfSightCheck;
     private FreecamPacketListener freecamListener;
 
     private BukkitTask updateTask;
     private BukkitTask cacheTask;
+    private long tickCounter = 0L;
 
     @Override
     public void onEnable() {
@@ -85,24 +93,39 @@ public final class AntiESPFreecam extends JavaPlugin implements Listener {
         CheatConfig initial = CheatConfig.load(getConfig());
         configRef.set(initial);
 
-        // --- Anti-ESP ---
+        this.packetEventsGuard = new PacketEventsGuard();
+        if (!packetEventsGuard.isReady()) {
+            getLogger().severe("PacketEvents 2.x is not initialized or missing; disabling AntiESPFreecam.");
+            getServer().getPluginManager().disablePlugin(this);
+            return;
+        }
+
+        // Anti-ESP engine
         this.tracker = new VisibilityTracker(configRef);
-        this.rehydrationHandler = new RehydrationHandler(this, configRef, tracker);
-        this.packetHider = new PacketHider(this, configRef, tracker);
+        this.rehydrationHandler = new RehydrationHandler(this, configRef, tracker, packetEventsGuard);
+        this.packetHider = new PacketHider(configRef, tracker);
 
-        // --- Anti-Freecam (chia sẻ snapshot với Anti-ESP, 100% Netty-safe) ---
-        this.reachCheck = new FreecamReachCheck(this, configRef);
-        this.lineOfSightCheck = new FreecamLineOfSightCheck(this, configRef, tracker.getOcclusion());
-        this.freecamListener = new FreecamPacketListener(this, configRef, tracker, reachCheck, lineOfSightCheck);
+        // Anti-Freecam engine (shares WorldBlockCache & VoxelDDA, strictly Netty-safe)
+        this.alertManager = new FreecamAlertManager(this, configRef);
+        this.reachCheck = new FreecamReachCheck(configRef, alertManager);
+        this.lineOfSightCheck = new FreecamLineOfSightCheck(configRef, tracker.getOcclusion(), alertManager);
+        this.freecamListener = new FreecamPacketListener(configRef, tracker, reachCheck, lineOfSightCheck);
 
-        registerPacketListeners();
+        // Register external PacketEvents listeners (never call setAPI/load/init/terminate)
+        packetEventsGuard.registerListener(packetHider, PacketListenerPriority.LOW);
+        packetEventsGuard.registerListener(freecamListener, PacketListenerPriority.LOW);
+
+        // Register commands & tab-completer
+        VfespCommand cmd = new VfespCommand(this);
+        PluginCommand vfespCmd = getCommand("vfesp");
+        if (vfespCmd != null) {
+            vfespCmd.setExecutor(cmd);
+            vfespCmd.setTabCompleter(cmd);
+        }
+
         getServer().getPluginManager().registerEvents(this, this);
         startTasks();
-
-        getLogger().info("AntiESPFreecam enabled (ESP: " + initial.isEspEnabled()
-                + ", Freecam: " + initial.isFreecamEnabled()
-                + ", AudioFilter: " + initial.isFilterAudioParticles()
-                + ", ChunkNbtScrub: " + initial.isFilterChunkBlockEntities() + ")");
+        logStartupReport(initial);
     }
 
     @Override
@@ -120,60 +143,47 @@ public final class AntiESPFreecam extends JavaPlugin implements Listener {
                 rehydrationHandler.restoreAll(online);
             }
         }
-        unregisterPacketListeners();
+        if (packetEventsGuard != null) {
+            packetEventsGuard.unregisterAll();
+        }
         if (tracker != null) {
             tracker.shutdown();
         }
-        getLogger().info("AntiESPFreecam disabled.");
+        getLogger().info("AntiESPFreecam disabled cleanly.");
+    }
+
+    private void logStartupReport(CheatConfig cfg) {
+        PluginManager pm = getServer().getPluginManager();
+        String hooks = "VNIAC=" + (pm.isPluginEnabled("VNIAC") ? "yes" : "no")
+                + " AntiXag=" + (pm.isPluginEnabled("AntiXag") ? "yes" : "no")
+                + " Floodgate=" + (pm.isPluginEnabled("floodgate") ? "yes" : "no")
+                + " ViaVersion=" + (pm.isPluginEnabled("ViaVersion") ? "yes" : "no");
+        String report = String.join("\n",
+                "================ AntiESPFreecam v" + getPluginMeta().getVersion() + " ================",
+                "  Backend     : PacketEvents " + packetEventsGuard.getVersionString()
+                        + " (protocol " + packetEventsGuard.getServerVersionName()
+                        + ", listeners=" + packetEventsGuard.getRegisteredListenerCount() + ")",
+                "  Engines     : ESP=" + cfg.isEspEnabled()
+                        + " | Freecam=" + cfg.isFreecamEnabled()
+                        + " | MetadataSpoof=" + cfg.isMetadataSpoofEnabled()
+                        + " | Lang=" + cfg.getLanguage(),
+                "  PvP Safety  : minHide=" + cfg.getMinHideDistance() + "m"
+                        + " | combatGrace=" + cfg.getCombatGraceTicks() + "t"
+                        + " | peekLead=" + cfg.getPeekLeadMs() + "ms",
+                "  Throttle    : adaptive=" + cfg.isAdaptiveMsptThrottle()
+                        + " (threshold=" + cfg.getMsptThreshold() + "ms, intervals="
+                        + cfg.getScanIntervalBaseTicks() + "/"
+                        + cfg.getScanIntervalElevatedTicks() + "/"
+                        + cfg.getScanIntervalCriticalTicks() + "t)",
+                "  Coexistence : " + hooks,
+                "======================================================"
+        );
+        getLogger().info("\n" + report);
     }
 
     /* ------------------------------------------------------------------ */
-    /* Commands                                                            */
+    /* Scheduled main-thread tasks                                         */
     /* ------------------------------------------------------------------ */
-
-    @Override
-    public boolean onCommand(CommandSender sender, Command command, String label, String[] args) {
-        if (!command.getName().equalsIgnoreCase("antiespfreecam")) {
-            return false;
-        }
-        if (args.length == 0 || args[0].equalsIgnoreCase("status")) {
-            CheatConfig cfg = configRef.get();
-            sender.sendMessage("[AntiESPFreecam] ESP=" + cfg.isEspEnabled()
-                    + " Freecam=" + cfg.isFreecamEnabled()
-                    + " | Observers=" + tracker.getObserverCount()
-                    + " TrackedEntities=" + tracker.getTrackedEntityCount()
-                    + " CachedSections=" + tracker.getOcclusion().getCachedSectionCount()
-                    + " DirtySections=" + tracker.getOcclusion().getDirtySectionCount());
-            return true;
-        }
-        if (args[0].equalsIgnoreCase("reload")) {
-            reload();
-            sender.sendMessage("[AntiESPFreecam] Đã tải lại cấu hình thành công.");
-            return true;
-        }
-        sender.sendMessage("Usage: /antiespfreecam <reload|status>");
-        return true;
-    }
-
-    /* ------------------------------------------------------------------ */
-    /* Registration & Tasks                                                */
-    /* ------------------------------------------------------------------ */
-
-    private void registerPacketListeners() {
-        ProtocolManager manager = ProtocolLibrary.getProtocolManager();
-        manager.addPacketListener(packetHider);
-        manager.addPacketListener(freecamListener);
-    }
-
-    private void unregisterPacketListeners() {
-        ProtocolManager manager = ProtocolLibrary.getProtocolManager();
-        if (packetHider != null) {
-            manager.removePacketListener(packetHider);
-        }
-        if (freecamListener != null) {
-            manager.removePacketListener(freecamListener);
-        }
-    }
 
     private void startTasks() {
         this.updateTask = getServer().getScheduler().runTaskTimer(this, this::updateAll, 1L, 1L);
@@ -181,16 +191,67 @@ public final class AntiESPFreecam extends JavaPlugin implements Listener {
     }
 
     private void updateAll() {
-        tracker.tickAll(getServer().getOnlinePlayers());
+        tickCounter++;
+        double mspt = readAverageTickTimeMs();
+        tracker.tickAll(getServer().getOnlinePlayers(), tickCounter, mspt);
         rehydrationHandler.apply();
+    }
+
+    private double readAverageTickTimeMs() {
+        try {
+            return getServer().getAverageTickTime();
+        } catch (Throwable ignored) {
+            return 0.0D;
+        }
     }
 
     private void purgeCaches() {
         CheatConfig cfg = configRef.get();
         tracker.pruneStaleEntities();
         tracker.getOcclusion().pruneStaleSections(cfg.getSnapshotStaleCleanupSeconds() * 1000L);
-        reachCheck.pruneStale();
-        lineOfSightCheck.pruneStale();
+        alertManager.pruneStale();
+    }
+
+    /* ------------------------------------------------------------------ */
+    /* Combat grace tracking (PvP & VNIAC coexistence safety)              */
+    /* ------------------------------------------------------------------ */
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onEntityDamageByEntity(EntityDamageByEntityEvent event) {
+        Player victim = (event.getEntity() instanceof Player p) ? p : null;
+        Player attacker = resolvePlayerAttacker(event.getDamager());
+        if (victim == null && attacker == null) {
+            return;
+        }
+        if (attacker != null && victim != null) {
+            tracker.getCombatTracker().recordPairCombat(attacker.getUniqueId(), victim.getUniqueId(), tickCounter);
+        } else if (victim != null) {
+            tracker.getCombatTracker().recordCombat(victim.getUniqueId(), tickCounter);
+        } else {
+            tracker.getCombatTracker().recordCombat(attacker.getUniqueId(), tickCounter);
+        }
+    }
+
+    private static Player resolvePlayerAttacker(Entity damager) {
+        if (damager instanceof Player player) {
+            return player;
+        }
+        if (damager instanceof Projectile projectile) {
+            ProjectileSource shooter = projectile.getShooter();
+            if (shooter instanceof Player player) {
+                return player;
+            }
+        }
+        if (damager instanceof AreaEffectCloud cloud) {
+            ProjectileSource source = cloud.getSource();
+            if (source instanceof Player player) {
+                return player;
+            }
+        }
+        if (damager instanceof TNTPrimed tnt && tnt.getSource() instanceof Player player) {
+            return player;
+        }
+        return null;
     }
 
     /* ------------------------------------------------------------------ */
@@ -211,8 +272,7 @@ public final class AntiESPFreecam extends JavaPlugin implements Listener {
         tracker.removeEntity(event.getPlayer());
         rehydrationHandler.onQuit(uuid);
         rehydrationHandler.forgetEntity(uuid);
-        reachCheck.clearViolations(uuid);
-        lineOfSightCheck.clearViolations(uuid);
+        alertManager.clear(uuid);
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
@@ -231,7 +291,6 @@ public final class AntiESPFreecam extends JavaPlugin implements Listener {
 
     @EventHandler(priority = EventPriority.MONITOR)
     public void onWorldChange(PlayerChangedWorldEvent event) {
-        // [FIX] Chỉ khôi phục và reset đúng người chơi vừa đổi world (không xóa sạch cả server!).
         Player player = event.getPlayer();
         rehydrationHandler.restoreAll(player);
         tracker.resetObserverForWorldChange(player.getUniqueId());
@@ -251,8 +310,24 @@ public final class AntiESPFreecam extends JavaPlugin implements Listener {
     }
 
     /* ------------------------------------------------------------------ */
-    /* Block mutation & chunk lifecycle -> dirty section invalidation      */
+    /* Block mutation & chunk/world lifecycle -> WorldBlockCache updates   */
     /* ------------------------------------------------------------------ */
+
+    private void updateBlockCleared(Block block) {
+        if (block != null) {
+            tracker.getOcclusion().updateBlock(
+                    block.getWorld().getUID(), block.getX(), block.getY(), block.getZ(),
+                    WorldBlockCache.TRANSPARENT);
+        }
+    }
+
+    private void updateBlockLive(Block block) {
+        if (block != null) {
+            byte opacity = BlockOpacityClassifier.classify(block);
+            tracker.getOcclusion().updateBlock(
+                    block.getWorld().getUID(), block.getX(), block.getY(), block.getZ(), opacity);
+        }
+    }
 
     private void markDirty(Block block) {
         if (block != null) {
@@ -263,17 +338,21 @@ public final class AntiESPFreecam extends JavaPlugin implements Listener {
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onBlockBreak(BlockBreakEvent event) {
-        markDirty(event.getBlock());
+        updateBlockCleared(event.getBlock());
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onBlockPlace(BlockPlaceEvent event) {
-        markDirty(event.getBlock());
+        updateBlockLive(event.getBlock());
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onBlockBurn(BlockBurnEvent event) {
+        updateBlockCleared(event.getBlock());
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onDoorToggle(PlayerInteractEvent event) {
-        // Đóng/mở cửa đặc (Spruce/DarkOak/Crimson/Warped/PaleOak) đổi trạng thái opacity.
         Block block = event.getClickedBlock();
         if (block != null && block.getType().name().endsWith("_DOOR")) {
             markDirty(block);
@@ -291,7 +370,6 @@ public final class AntiESPFreecam extends JavaPlugin implements Listener {
         if (source.getType().name().endsWith("_DOOR")) {
             markDirty(source);
         }
-        // BlockRedstoneEvent phát sinh trên nguồn điện (pressure plate/lever/dust), nên kiểm tra 6 mặt kề.
         for (BlockFace face : CARDINAL_FACES) {
             Block neighbor = source.getRelative(face);
             if (neighbor.getType().name().endsWith("_DOOR")) {
@@ -300,21 +378,17 @@ public final class AntiESPFreecam extends JavaPlugin implements Listener {
         }
     }
 
-    private static final BlockFace[] CARDINAL_FACES = {
-            BlockFace.NORTH, BlockFace.SOUTH, BlockFace.EAST, BlockFace.WEST, BlockFace.UP, BlockFace.DOWN
-    };
-
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onBlockExplode(BlockExplodeEvent event) {
         for (Block block : event.blockList()) {
-            markDirty(block);
+            updateBlockCleared(block);
         }
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onEntityExplode(EntityExplodeEvent event) {
         for (Block block : event.blockList()) {
-            markDirty(block);
+            updateBlockCleared(block);
         }
     }
 
@@ -367,7 +441,7 @@ public final class AntiESPFreecam extends JavaPlugin implements Listener {
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onLeavesDecay(LeavesDecayEvent event) {
-        markDirty(event.getBlock());
+        updateBlockCleared(event.getBlock());
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
@@ -387,38 +461,47 @@ public final class AntiESPFreecam extends JavaPlugin implements Listener {
     }
 
     /* ------------------------------------------------------------------ */
-    /* Accessors & Hot Reload                                              */
+    /* Accessors, Hot Reload, and World Toggle                             */
     /* ------------------------------------------------------------------ */
 
-    public CheatConfig getCheatConfig() {
-        return configRef.get();
-    }
+    public CheatConfig getCheatConfig() { return configRef.get(); }
+    public PacketEventsGuard getPacketEventsGuard() { return packetEventsGuard; }
+    public VisibilityTracker getTracker() { return tracker; }
+    public RehydrationHandler getRehydrationHandler() { return rehydrationHandler; }
+    public VisibilityCache getVisibilityCache() { return tracker.getCache(); }
+    public OcclusionEngine getOcclusionEngine() { return tracker.getOcclusion(); }
+    public FreecamReachCheck getReachCheck() { return reachCheck; }
+    public FreecamLineOfSightCheck getLineOfSightCheck() { return lineOfSightCheck; }
 
-    public VisibilityTracker getTracker() {
-        return tracker;
-    }
-
-    public VisibilityCache getVisibilityCache() {
-        return tracker.getCache();
-    }
-
-    public OcclusionEngine getOcclusionEngine() {
-        return tracker.getOcclusion();
-    }
-
-    public FreecamReachCheck getReachCheck() {
-        return reachCheck;
-    }
-
-    public FreecamLineOfSightCheck getLineOfSightCheck() {
-        return lineOfSightCheck;
-    }
-
-    public void reload() {
+    public CheatConfig reload() {
         reloadConfig();
         CheatConfig updated = CheatConfig.load(getConfig());
         configRef.set(updated);
-        getLogger().info("Configuration reloaded (ESP: " + updated.isEspEnabled()
-                + ", Freecam: " + updated.isFreecamEnabled() + ").");
+        if (!updated.isEspEnabled() && rehydrationHandler != null) {
+            for (Player online : getServer().getOnlinePlayers()) {
+                rehydrationHandler.restoreAll(online);
+            }
+        }
+        getLogger().info("Configuration reloaded (ESP=" + updated.isEspEnabled()
+                + ", Freecam=" + updated.isFreecamEnabled()
+                + ", MetadataSpoof=" + updated.isMetadataSpoofEnabled() + ").");
+        return updated;
+    }
+
+    /**
+     * Toggles Anti-ESP/Freecam in the given world and persists {@code exempt.blocked-worlds}.
+     *
+     * @return {@code true} if the world is now disabled (blocked), {@code false} if enabled
+     */
+    public boolean toggleWorld(String worldName) {
+        CheatConfig updated = configRef.updateAndGet(cfg -> cfg.withWorldToggled(worldName));
+        getConfig().set("exempt.blocked-worlds", updated.getBlockedWorldList());
+        saveConfig();
+
+        boolean nowBlocked = updated.isWorldBlocked(worldName);
+        if (nowBlocked && rehydrationHandler != null) {
+            rehydrationHandler.restoreWorld(worldName);
+        }
+        return nowBlocked;
     }
 }

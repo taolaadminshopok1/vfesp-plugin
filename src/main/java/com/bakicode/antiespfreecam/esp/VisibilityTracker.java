@@ -2,7 +2,7 @@ package com.bakicode.antiespfreecam.esp;
 
 import com.bakicode.antiespfreecam.config.CheatConfig;
 import com.bakicode.antiespfreecam.util.BoundingBoxSampler;
-import com.comphenix.protocol.wrappers.BlockPosition;
+import org.bukkit.Bukkit;
 import org.bukkit.Chunk;
 import org.bukkit.ChunkSnapshot;
 import org.bukkit.GameMode;
@@ -19,6 +19,7 @@ import org.bukkit.entity.Item;
 import org.bukkit.entity.ItemFrame;
 import org.bukkit.entity.LivingEntity;
 import org.bukkit.entity.Player;
+import org.bukkit.entity.Pose;
 import org.bukkit.entity.Vehicle;
 import org.bukkit.util.BoundingBox;
 import org.bukkit.util.Vector;
@@ -36,29 +37,15 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
- * [PERF / SEC / THREAD-SAFETY] Cầu nối bất biến giữa Main Thread, Raytrace Workers và Netty.
+ * Thread-safe bridge between the main server thread, async raytrace workers, and Netty IO threads.
  *
- * <p>Các lỗi nghiêm trọng đã được vá:</p>
- * <ul>
- *   <li>Thay thế 2 lần {@code world.getNearbyEntities(48,48,48)} mỗi người/tick bằng Spatial Grid
- *       theo chunk (chỉ quét mỗi loaded chunk quanh người chơi đúng 1 lần/tick).</li>
- *   <li>Sửa lỗi {@code removeIf(dist >= maxDist)} xóa ngay bản ghi {@code FALSE} trước khi
- *       {@link RehydrationHandler} kịp gọi {@code hideEntity()} (bug thực thể kẹt ngoài 48m!).</li>
- *   <li>Sửa lỗi mặc định {@code Boolean.TRUE} cho entity mới gây rò rỉ gói SPAWN ban đầu tới
- *       cache ESP của Meteor/Wurst: nay mặc định {@code FALSE} + raytrace ưu tiên tức thì!</li>
- *   <li>Sửa va chạm hash {@code pairKey()} bằng cách đóng gói 2 entityId 32-bit vào {@code long}.</li>
- *   <li>Xóa {@code lastTraceTime.clear()} / {@code pendingTraces.clear()} toàn cục khi 1 người quit.</li>
- *   <li>Cache đầy đủ {@link ObserverState} (reach attributes 1.20.5+/1.21, ping, gamemode, exempt,
- *       velocity, look vector) để Netty tuyệt đối không gọi Bukkit API nữa.</li>
- *   <li>Thêm chống flicker ({@code hideDebounceTicks} khi chuyển VISIBLE→HIDDEN, 0 tick khi hiện lại)
- *       và throttle phía sau lưng (vẫn giữ an toàn F5 / xoay nhanh).</li>
- *   <li>Chấm dứt memory leak ở {@code clientStates}, {@code lastTraceTime}, {@code hiddenStreaks}
- *       và bỏ giữ strong reference Bukkit {@link Entity} giữa các tick.</li>
- * </ul>
+ * <p>Strictly enforces the Netty thread boundary: all Bukkit entity/world reads occur on the main
+ * server thread inside {@link #tickAll}, producing immutable {@link ObserverState} and
+ * {@link EntityState} snapshots for lock-free reading by Netty and raytrace workers.</p>
  */
 public final class VisibilityTracker {
 
-    /** Trạng thái entity phía client (strict pairing cho hideEntity / showEntity). */
+    /** Client-side entity visibility state for strict DESTROY / RESPAWN pairing. */
     public enum ClientState {
         UNKNOWN,
         VISIBLE,
@@ -66,7 +53,7 @@ public final class VisibilityTracker {
         FILTERED
     }
 
-    /** Bản sao không gian bất biến của entity (Netty & worker đọc an toàn). */
+    /** Immutable spatial snapshot of a tracked entity (safe on Netty and async workers). */
     public static final class EntityState {
         public final int entityId;
         public final UUID uuid;
@@ -84,21 +71,29 @@ public final class VisibilityTracker {
         public final UUID worldId;
         public final boolean player;
         public final boolean item;
+        public final boolean armorStand;
+        public final boolean itemFrame;
+        public final boolean chestMinecart;
         public final boolean living;
         public volatile long lastSeenMillis;
 
-        EntityState(int entityId, UUID uuid, EntityType type, BoundingBox box, double headY,
-                    double vx, double vy, double vz, UUID worldId,
-                    boolean player, boolean item, boolean living, long nowMillis) {
+        public EntityState(int entityId, UUID uuid, EntityType type,
+                           double minX, double minY, double minZ,
+                           double maxX, double maxY, double maxZ,
+                           double headY, double vx, double vy, double vz,
+                           UUID worldId,
+                           boolean player, boolean item, boolean armorStand,
+                           boolean itemFrame, boolean chestMinecart, boolean living,
+                           long nowMillis) {
             this.entityId = entityId;
             this.uuid = uuid;
             this.type = type;
-            this.minX = box.getMinX();
-            this.minY = box.getMinY();
-            this.minZ = box.getMinZ();
-            this.maxX = box.getMaxX();
-            this.maxY = box.getMaxY();
-            this.maxZ = box.getMaxZ();
+            this.minX = minX;
+            this.minY = minY;
+            this.minZ = minZ;
+            this.maxX = maxX;
+            this.maxY = maxY;
+            this.maxZ = maxZ;
             this.headY = headY;
             this.vx = vx;
             this.vy = vy;
@@ -106,52 +101,23 @@ public final class VisibilityTracker {
             this.worldId = worldId;
             this.player = player;
             this.item = item;
+            this.armorStand = armorStand;
+            this.itemFrame = itemFrame;
+            this.chestMinecart = chestMinecart;
             this.living = living;
             this.lastSeenMillis = nowMillis;
         }
 
-        public int getEntityId() {
-            return entityId;
+        public boolean isMob() {
+            return living && !player && !armorStand;
         }
 
-        public UUID getUuid() {
-            return uuid;
-        }
-
-        public EntityType getType() {
-            return type;
-        }
-
-        public boolean isPlayer() {
-            return player;
-        }
-
-        public boolean isItem() {
-            return item;
-        }
-
-        public boolean isLiving() {
-            return living;
-        }
-
-        public UUID getWorldId() {
-            return worldId;
-        }
-
-        public double centerX() {
-            return (minX + maxX) * 0.5D;
-        }
-
-        public double centerY() {
-            return (minY + maxY) * 0.5D;
-        }
-
-        public double centerZ() {
-            return (minZ + maxZ) * 0.5D;
-        }
+        public double centerX() { return (minX + maxX) * 0.5D; }
+        public double centerY() { return (minY + maxY) * 0.5D; }
+        public double centerZ() { return (minZ + maxZ) * 0.5D; }
     }
 
-    /** Bản sao bất biến của người quan sát (dùng cho cả Anti-ESP và Anti-Freecam trên Netty). */
+    /** Immutable observer snapshot shared with Anti-ESP and Anti-Freecam on Netty. */
     public static final class ObserverState {
         public final int entityId;
         public final UUID uuid;
@@ -167,18 +133,19 @@ public final class VisibilityTracker {
         public final double vz;
         public final int pingMs;
         public final GameMode gameMode;
+        public final Pose pose;
         public final double blockReach;
         public final double entityReach;
         public final UUID worldId;
         public final boolean exempt;
 
-        ObserverState(int entityId, UUID uuid, String name,
-                      double eyeX, double eyeY, double eyeZ,
-                      double lookX, double lookY, double lookZ,
-                      double vx, double vy, double vz,
-                      int pingMs, GameMode gameMode,
-                      double blockReach, double entityReach,
-                      UUID worldId, boolean exempt) {
+        public ObserverState(int entityId, UUID uuid, String name,
+                             double eyeX, double eyeY, double eyeZ,
+                             double lookX, double lookY, double lookZ,
+                             double vx, double vy, double vz,
+                             int pingMs, GameMode gameMode, Pose pose,
+                             double blockReach, double entityReach,
+                             UUID worldId, boolean exempt) {
             this.entityId = entityId;
             this.uuid = uuid;
             this.name = name;
@@ -193,6 +160,7 @@ public final class VisibilityTracker {
             this.vz = vz;
             this.pingMs = pingMs;
             this.gameMode = gameMode;
+            this.pose = pose;
             this.blockReach = blockReach;
             this.entityReach = entityReach;
             this.worldId = worldId;
@@ -200,113 +168,98 @@ public final class VisibilityTracker {
         }
     }
 
-    private static final Attribute BLOCK_REACH_ATTR = lookupAttribute(
-            "block_interaction_range", "generic.block_interaction_range");
-    private static final Attribute ENTITY_REACH_ATTR = lookupAttribute(
-            "entity_interaction_range", "generic.entity_interaction_range");
+    private static volatile boolean attributesResolved = false;
+    private static Attribute blockReachAttr;
+    private static Attribute entityReachAttr;
+    private static Attribute scaleAttr;
 
     private final AtomicReference<CheatConfig> configRef;
     private final OcclusionEngine occlusion;
     private final VisibilityCache cache;
+    private final CombatTracker combatTracker;
+    private final AdaptiveMsptThrottle msptThrottle;
+    private final EntityMetadataCache metadataCache;
 
-    /** EntityId -> state (đọc an toàn từ Netty & workers). */
     private final ConcurrentHashMap<Integer, EntityState> entities = new ConcurrentHashMap<>();
-
-    /** UUID -> observer state (đọc an toàn từ Netty & workers). */
     private final ConcurrentHashMap<UUID, ObserverState> observers = new ConcurrentHashMap<>();
-
-    /** Set UUID được miễn kiểm tra, cập nhật trên main thread để Netty đọc zero-Bukkit. */
     private final Set<UUID> exemptObservers = ConcurrentHashMap.newKeySet();
 
-    /** Chống submit trùng raytrace; key đóng gói (observerEntityId, targetEntityId) không đụng độ. */
     private final ConcurrentHashMap<Long, Boolean> pendingTraces = new ConcurrentHashMap<>();
-
-    /** Lần raytrace cuối cùng theo từng cặp (observerEntityId, targetEntityId). */
     private final ConcurrentHashMap<Long, Long> lastTraceTime = new ConcurrentHashMap<>();
-
-    /** Đếm số kết quả ẩn liên tiếp để debounce VISIBLE -> HIDDEN chống nhấp nháy. */
     private final ConcurrentHashMap<Long, Integer> hiddenStreaks = new ConcurrentHashMap<>();
-
-    /** Đánh dấu 1 entityId thuộc những observer pairKey nào để dọn nhanh theo observer quit. */
     private final ConcurrentHashMap<UUID, Integer> observerEntityIds = new ConcurrentHashMap<>();
 
-    /** Kết quả tầm nhìn mong muốn (nguồn sự thật duy nhất cho PacketHider & RehydrationHandler). */
     private final ConcurrentHashMap<UUID, ConcurrentHashMap<Integer, Boolean>> desired =
             new ConcurrentHashMap<>();
-
-    /** Trạng thái thực tế client đang nắm giữ. */
     private final ConcurrentHashMap<UUID, ConcurrentHashMap<Integer, ClientState>> clientStates =
             new ConcurrentHashMap<>();
 
-    /** [MAIN THREAD ONLY] Map entityId -> live Entity của đúng tick hiện tại (không rò rỉ lâu dài). */
+    // Main-thread scratch collections (reused across ticks for minimal GC)
     private final Map<Integer, Entity> currentTickEntities = new HashMap<>();
-
-    /** [MAIN THREAD ONLY] Spatial Grid chunkKey -> list EntityState trong chunk đó (rebuild mỗi tick). */
-    private final Map<OcclusionEngine.ChunkKey, List<EntityState>> spatialGrid = new HashMap<>();
-
-    /** [MAIN THREAD ONLY] Cache tái sử dụng tránh cấp phát mỗi tick. */
-    private final Map<OcclusionEngine.ChunkKey, ChunkSnapshot> roundChunkCache = new HashMap<>();
-    private final Set<OcclusionEngine.ChunkKey> activeChunks = new HashSet<>();
+    private final Map<Long, List<EntityState>> spatialGrid = new HashMap<>();
+    private final Map<Long, ChunkSnapshot> roundChunkCache = new HashMap<>();
+    private final Set<Long> activeChunks = new HashSet<>();
     private final List<EntityState> candidateBuffer = new ArrayList<>(128);
     private final Map<UUID, List<Player>> playersByWorld = new HashMap<>();
 
+    private volatile long currentServerTick = 0L;
+
     public VisibilityTracker(AtomicReference<CheatConfig> configRef) {
+        this(configRef, new WorldBlockCache(), new CombatTracker(), new AdaptiveMsptThrottle(),
+                new EntityMetadataCache());
+    }
+
+    public VisibilityTracker(AtomicReference<CheatConfig> configRef,
+                             WorldBlockCache blockCache,
+                             CombatTracker combatTracker,
+                             AdaptiveMsptThrottle msptThrottle,
+                             EntityMetadataCache metadataCache) {
         this.configRef = configRef;
         CheatConfig cfg = configRef.get();
         this.cache = new VisibilityCache(cfg.getCacheTtlMillis());
-        this.occlusion = new OcclusionEngine(cache, cfg.getRaytraceThreads());
+        this.occlusion = new OcclusionEngine(cache, blockCache, cfg.getRaytraceThreads());
+        this.combatTracker = combatTracker;
+        this.msptThrottle = msptThrottle;
+        this.metadataCache = metadataCache;
     }
 
     /* ------------------------------------------------------------------ */
-    /* Main-thread Spatial Grid tick pipeline                              */
+    /* Main-thread tick pipeline                                           */
     /* ------------------------------------------------------------------ */
 
-    /**
-     * [PERF] Một vòng quét duy nhất trên Main Thread cho toàn bộ server:
-     * 1) Cập nhật ObserverState + thu thập các chunk duy nhất quanh người chơi.
-     * 2) Chụp các chunk section bị thiếu/dirty (có giới hạn ngân sách/tick).
-     * 3) Đọc {@code chunk.getEntities()} đúng 1 lần mỗi chunk để dựng Spatial Grid.
-     * 4) Đánh giá toàn bộ cặp (observer, target) từ Spatial Grid — không gọi {@code getNearbyEntities}!
-     */
-    public void tickAll(Collection<? extends Player> onlinePlayers) {
+    public void tickAll(Collection<? extends Player> onlinePlayers, long serverTick, double currentMspt) {
+        this.currentServerTick = serverTick;
         CheatConfig cfg = configRef.get();
+
         currentTickEntities.clear();
-        spatialGrid.clear();
         roundChunkCache.clear();
-        activeChunks.clear();
         playersByWorld.clear();
 
         if (!cfg.isEspEnabled() && !cfg.isFreecamEnabled()) {
             return;
         }
 
+        occlusion.sampleRaycastRate();
         long nowMillis = System.currentTimeMillis();
-        double maxDist = cfg.getAlwaysHiddenDistance() + cfg.getDistanceHysteresis();
-        int chunkRadius = Math.max(1, (int) Math.ceil(maxDist / 16.0D));
-        int sectionRadiusY = Math.max(1, (int) Math.ceil(maxDist / 16.0D));
         int captureBudget = cfg.getMaxSectionCapturesPerTick();
 
-        // 1) Cập nhật trạng thái toàn bộ online players trước (phục vụ cả Anti-ESP & Anti-Freecam).
+        // Always refresh observer snapshots every tick so Anti-Freecam eye coordinates stay exact.
         for (Player player : onlinePlayers) {
             ObserverState obs = refreshObserver(player, cfg, nowMillis);
             if (obs == null) {
                 continue;
             }
-            // Đưa chính người chơi vào bảng entities & map tick hiện tại (để resolve nhanh + hide/show).
             EntityState selfState = buildEntityState(player, nowMillis);
             if (selfState != null) {
                 entities.put(selfState.entityId, selfState);
                 currentTickEntities.put(selfState.entityId, player);
             }
-
             if (cfg.isEspEnabled() && !obs.exempt) {
-                World world = player.getWorld();
-                playersByWorld.computeIfAbsent(world.getUID(), ignored -> new ArrayList<>()).add(player);
-            } else if (cfg.isFreecamEnabled() && !obs.exempt) {
-                // Vẫn cần chụp section nhỏ quanh player cho Freecam LoS check.
-                int cx = ((int) Math.floor(obs.eyeX)) >> 4;
-                int sy = ((int) Math.floor(obs.eyeY)) >> 4;
-                int cz = ((int) Math.floor(obs.eyeZ)) >> 4;
+                playersByWorld.computeIfAbsent(player.getWorld().getUID(), ignored -> new ArrayList<>()).add(player);
+            } else if (cfg.isFreecamEnabled() && !obs.exempt && captureBudget > 0) {
+                int cx = VoxelDDA.floor(obs.eyeX) >> 4;
+                int sy = VoxelDDA.floor(obs.eyeY) >> 4;
+                int cz = VoxelDDA.floor(obs.eyeZ) >> 4;
                 captureBudget -= occlusion.ensureSectionsForChunk(
                         player.getWorld(), cx, cz, sy - 1, sy + 1, roundChunkCache, captureBudget);
             }
@@ -316,24 +269,43 @@ public final class VisibilityTracker {
             return;
         }
 
-        // 2) Thu thập chunk duy nhất trong phạm vi quanh tất cả người quan sát + chụp section dirty.
+        // Evaluate adaptive MSPT throttle (stretches scan interval 2 -> 4 -> 8 ticks above threshold).
+        msptThrottle.evaluate(
+                currentMspt,
+                cfg.isAdaptiveMsptThrottle(),
+                cfg.getMsptThreshold(),
+                cfg.getMsptCriticalThreshold(),
+                cfg.getScanIntervalBaseTicks(),
+                cfg.getScanIntervalElevatedTicks(),
+                cfg.getScanIntervalCriticalTicks());
+
+        if (!msptThrottle.shouldScanThisTick(serverTick)) {
+            return;
+        }
+
+        boolean scanNonPlayers = msptThrottle.shouldScanNonPlayers();
+        double maxDist = cfg.getAlwaysHiddenDistance() + cfg.getDistanceHysteresis();
+        int chunkRadius = Math.max(1, (int) Math.ceil(maxDist / 16.0D));
+        int sectionRadiusY = Math.max(1, (int) Math.ceil(maxDist / 16.0D));
+
         for (Map.Entry<UUID, List<Player>> worldEntry : playersByWorld.entrySet()) {
             List<Player> worldPlayers = worldEntry.getValue();
             if (worldPlayers.isEmpty()) {
                 continue;
             }
             World world = worldPlayers.get(0).getWorld();
-            UUID worldId = world.getUID();
-
+            spatialGrid.clear();
             activeChunks.clear();
+            roundChunkCache.clear();
+
             for (Player observer : worldPlayers) {
                 ObserverState obs = observers.get(observer.getUniqueId());
                 if (obs == null) {
                     continue;
                 }
-                int centerCx = ((int) Math.floor(obs.eyeX)) >> 4;
-                int centerCz = ((int) Math.floor(obs.eyeZ)) >> 4;
-                int centerSy = ((int) Math.floor(obs.eyeY)) >> 4;
+                int centerCx = VoxelDDA.floor(obs.eyeX) >> 4;
+                int centerCz = VoxelDDA.floor(obs.eyeZ) >> 4;
+                int centerSy = VoxelDDA.floor(obs.eyeY) >> 4;
 
                 for (int dz = -chunkRadius; dz <= chunkRadius; dz++) {
                     int cz = centerCz + dz;
@@ -342,8 +314,8 @@ public final class VisibilityTracker {
                         if (!world.isChunkLoaded(cx, cz)) {
                             continue;
                         }
-                        OcclusionEngine.ChunkKey key = new OcclusionEngine.ChunkKey(worldId, cx, cz);
-                        if (activeChunks.add(key) && captureBudget > 0) {
+                        long chunkKey = WorldBlockCache.packChunkKey(cx, cz);
+                        if (activeChunks.add(chunkKey) && captureBudget > 0) {
                             captureBudget -= occlusion.ensureSectionsForChunk(
                                     world, cx, cz,
                                     centerSy - sectionRadiusY, centerSy + sectionRadiusY,
@@ -353,23 +325,21 @@ public final class VisibilityTracker {
                 }
             }
 
-            // 3) Quét mỗi loaded chunk ĐÚNG 1 LẦN để dựng Spatial Grid (giảm >10x CPU ở đông người).
-            for (OcclusionEngine.ChunkKey ck : activeChunks) {
-                if (!world.isChunkLoaded(ck.chunkX, ck.chunkZ)) {
+            // Build per-world chunk spatial grid (single pass per loaded chunk).
+            for (Long packedKey : activeChunks) {
+                int cx = (int) (packedKey >> 32);
+                int cz = (int) (long) packedKey;
+                if (!world.isChunkLoaded(cx, cz)) {
                     continue;
                 }
-                Chunk chunk = world.getChunkAt(ck.chunkX, ck.chunkZ);
+                Chunk chunk = world.getChunkAt(cx, cz);
                 Entity[] chunkEntities = chunk.getEntities();
                 if (chunkEntities.length == 0) {
                     continue;
                 }
                 List<EntityState> bucket = null;
                 for (Entity entity : chunkEntities) {
-                    if (entity == null || !entity.isValid()) {
-                        continue;
-                    }
-                    // Chỉ giữ các entity liên quan tới Anti-ESP hoặc Anti-Freecam interaction.
-                    if (!isRelevantEntity(entity)) {
+                    if (entity == null || !entity.isValid() || !isRelevantEntity(entity)) {
                         continue;
                     }
                     int id = entity.getEntityId();
@@ -387,20 +357,16 @@ public final class VisibilityTracker {
                     bucket.add(state);
                 }
                 if (bucket != null) {
-                    spatialGrid.put(ck, bucket);
+                    spatialGrid.put(packedKey, bucket);
                 }
             }
 
-            // 4) Đánh giá từng observer bằng Spatial Grid.
             for (Player observer : worldPlayers) {
-                evaluateObserver(observer, cfg, chunkRadius);
+                evaluateObserver(observer, cfg, chunkRadius, serverTick, scanNonPlayers);
             }
         }
     }
 
-    /**
-     * Đưa observer vào cache bất biến (chỉ gọi trên Main Thread).
-     */
     public ObserverState refreshObserver(Player player, CheatConfig cfg, long nowMillis) {
         if (player == null || !player.isOnline()) {
             return null;
@@ -420,19 +386,23 @@ public final class VisibilityTracker {
 
         Vector look = loc.getDirection();
         Vector vel = player.getVelocity();
-        double blockReach = resolveReach(player, BLOCK_REACH_ATTR,
-                player.getGameMode() == GameMode.CREATIVE || player.getGameMode() == GameMode.SPECTATOR
-                        ? cfg.getCreativeReach() : cfg.getSurvivalReach());
-        double entityReach = resolveReach(player, ENTITY_REACH_ATTR,
-                player.getGameMode() == GameMode.CREATIVE || player.getGameMode() == GameMode.SPECTATOR
-                        ? cfg.getCreativeReach() : cfg.getSurvivalReach());
+        Pose pose = player.getPose();
+        double scale = resolveScale(player);
+        double eyeHeight = VoxelDDA.eyeHeightForPose(pose, scale);
+
+        boolean creative = player.getGameMode() == GameMode.CREATIVE
+                || player.getGameMode() == GameMode.SPECTATOR;
+        double fallbackReach = creative ? cfg.getCreativeReach() : cfg.getSurvivalReach();
+        ensureAttributesResolved();
+        double blockReach = resolveReach(player, blockReachAttr, fallbackReach);
+        double entityReach = resolveReach(player, entityReachAttr, fallbackReach);
 
         ObserverState state = new ObserverState(
                 player.getEntityId(),
                 uuid,
                 player.getName(),
                 loc.getX(),
-                loc.getY() + player.getEyeHeight(),
+                loc.getY() + eyeHeight,
                 loc.getZ(),
                 look.getX(),
                 look.getY(),
@@ -442,6 +412,7 @@ public final class VisibilityTracker {
                 vel.getZ(),
                 Math.max(0, player.getPing()),
                 player.getGameMode(),
+                pose,
                 blockReach,
                 entityReach,
                 world.getUID(),
@@ -477,34 +448,67 @@ public final class VisibilityTracker {
         if (box == null) {
             return null;
         }
+        EntityType type = entity.getType();
         boolean isPlayer = entity instanceof Player;
-        boolean isLiving = entity instanceof LivingEntity;
+        boolean isArmorStand = entity instanceof ArmorStand;
         boolean isItem = entity instanceof Item;
-        double headY = isLiving ? (loc.getY() + ((LivingEntity) entity).getEyeHeight()) : box.getMaxY();
+        boolean isItemFrame = entity instanceof ItemFrame
+                || type == EntityType.ITEM_FRAME
+                || type == EntityType.GLOW_ITEM_FRAME;
+        boolean isChestMinecart = type == EntityType.CHEST_MINECART;
+        boolean isLiving = entity instanceof LivingEntity;
+
+        double headY;
+        if (isPlayer) {
+            Player p = (Player) entity;
+            headY = loc.getY() + VoxelDDA.eyeHeightForPose(p.getPose(), resolveScale(p));
+        } else if (isLiving) {
+            headY = loc.getY() + ((LivingEntity) entity).getEyeHeight();
+        } else {
+            headY = box.getMaxY();
+        }
+
         Vector vel = entity.getVelocity();
         return new EntityState(
                 entity.getEntityId(),
                 entity.getUniqueId(),
-                entity.getType(),
-                box,
+                type,
+                box.getMinX(), box.getMinY(), box.getMinZ(),
+                box.getMaxX(), box.getMaxY(), box.getMaxZ(),
                 headY,
-                vel.getX(),
-                vel.getY(),
-                vel.getZ(),
+                vel.getX(), vel.getY(), vel.getZ(),
                 world.getUID(),
                 isPlayer,
                 isItem,
+                isArmorStand,
+                isItemFrame,
+                isChestMinecart,
                 isLiving,
                 nowMillis
         );
     }
 
     private static boolean isRelevantEntity(Entity entity) {
+        EntityType type = entity.getType();
         return entity instanceof LivingEntity
                 || entity instanceof Item
-                || entity instanceof Vehicle
                 || entity instanceof ItemFrame
-                || entity instanceof ArmorStand;
+                || entity instanceof ArmorStand
+                || entity instanceof Vehicle
+                || type == EntityType.CHEST_MINECART;
+    }
+
+    private static void ensureAttributesResolved() {
+        if (attributesResolved) {
+            return;
+        }
+        if (Bukkit.getServer() == null) {
+            return;
+        }
+        blockReachAttr = lookupAttribute("block_interaction_range", "generic.block_interaction_range");
+        entityReachAttr = lookupAttribute("entity_interaction_range", "generic.entity_interaction_range");
+        scaleAttr = lookupAttribute("scale", "generic.scale");
+        attributesResolved = true;
     }
 
     private static double resolveReach(Player player, Attribute attr, double fallback) {
@@ -515,6 +519,15 @@ public final class VisibilityTracker {
         return instance != null ? Math.max(fallback, instance.getValue()) : fallback;
     }
 
+    private static double resolveScale(Player player) {
+        ensureAttributesResolved();
+        if (scaleAttr == null) {
+            return 1.0D;
+        }
+        AttributeInstance instance = player.getAttribute(scaleAttr);
+        return instance != null ? instance.getValue() : 1.0D;
+    }
+
     private static Attribute lookupAttribute(String... keys) {
         for (String key : keys) {
             try {
@@ -523,17 +536,48 @@ public final class VisibilityTracker {
                     return attr;
                 }
             } catch (Throwable ignored) {
-                // Bỏ qua nếu server đang chạy phiên bản cũ hơn 1.20.5.
+                // Fallback for older 1.21 minor builds or unit test environments.
             }
         }
         return null;
     }
 
     /* ------------------------------------------------------------------ */
-    /* Per-observer evaluation                                             */
+    /* Per-observer evaluation, min-hide-distance & combat grace           */
     /* ------------------------------------------------------------------ */
 
-    private void evaluateObserver(Player observer, CheatConfig cfg, int chunkRadius) {
+    /**
+     * Pure exemption predicate testable without a live server.
+     *
+     * <p>Returns {@code true} when {@code target} MUST remain visible to {@code observer}
+     * because it is within {@code min-hide-distance} (default 8 blocks) or because either
+     * player is inside the active {@code combat-grace-ticks} window (default 100 ticks / 5s).</p>
+     */
+    public boolean isExemptFromHiding(ObserverState observer, EntityState target,
+                                      CheatConfig cfg, long serverTick) {
+        if (observer == null || target == null || cfg == null) {
+            return true;
+        }
+        if (observer.exempt || observer.entityId == target.entityId) {
+            return true;
+        }
+        double distSq = distanceSquared(observer, target);
+        double minHide = cfg.getMinHideDistance();
+        if (distSq <= minHide * minHide) {
+            return true;
+        }
+        if (target.player && cfg.getCombatGraceTicks() > 0L) {
+            long grace = cfg.getCombatGraceTicks();
+            if (combatTracker.isInCombat(target.uuid, serverTick, grace)
+                    || combatTracker.isInCombat(observer.uuid, serverTick, grace)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void evaluateObserver(Player observer, CheatConfig cfg, int chunkRadius,
+                                  long serverTick, boolean scanNonPlayers) {
         UUID observerId = observer.getUniqueId();
         ObserverState observerState = observers.get(observerId);
         if (observerState == null) {
@@ -545,27 +589,28 @@ public final class VisibilityTracker {
         ConcurrentHashMap<Integer, ClientState> stateForObserver =
                 clientStates.computeIfAbsent(observerId, ignored -> new ConcurrentHashMap<>());
 
-        double visibleGate = cfg.getAlwaysVisibleDistance();
         double maxDistance = cfg.getAlwaysHiddenDistance();
         double hardHideDistance = maxDistance + cfg.getDistanceHysteresis();
-        double visibleGateSq = visibleGate * visibleGate;
         double maxDistanceSq = maxDistance * maxDistance;
         double hardHideSq = hardHideDistance * hardHideDistance;
 
-        int centerCx = ((int) Math.floor(observerState.eyeX)) >> 4;
-        int centerCz = ((int) Math.floor(observerState.eyeZ)) >> 4;
+        int centerCx = VoxelDDA.floor(observerState.eyeX) >> 4;
+        int centerCz = VoxelDDA.floor(observerState.eyeZ) >> 4;
         UUID worldId = observerState.worldId;
 
         candidateBuffer.clear();
         for (int dz = -chunkRadius; dz <= chunkRadius; dz++) {
             for (int dx = -chunkRadius; dx <= chunkRadius; dx++) {
                 List<EntityState> bucket = spatialGrid.get(
-                        new OcclusionEngine.ChunkKey(worldId, centerCx + dx, centerCz + dz));
+                        WorldBlockCache.packChunkKey(centerCx + dx, centerCz + dz));
                 if (bucket == null) {
                     continue;
                 }
                 for (EntityState state : bucket) {
                     if (state.entityId == observerState.entityId || !shouldTrack(state, cfg)) {
+                        continue;
+                    }
+                    if (!state.player && !scanNonPlayers) {
                         continue;
                     }
                     double dSq = distanceSquared(observerState, state);
@@ -577,7 +622,7 @@ public final class VisibilityTracker {
             }
         }
 
-        // Giới hạn số entity phi-player theo dõi mỗi observer (ưu tiên Players trước, gần nhất trước).
+        // Prioritize players first, then nearest entities when capped.
         int cap = cfg.getMaxTrackedEntitiesPerObserver();
         if (candidateBuffer.size() > cap) {
             candidateBuffer.sort(Comparator
@@ -592,22 +637,22 @@ public final class VisibilityTracker {
             }
             processed++;
 
-            double distanceSquared = distanceSquared(observerState, state);
             long key = pairKey(observerState.entityId, state.entityId);
 
-            if (distanceSquared <= visibleGateSq) {
+            // Hard PvP & proximity safety: never hide inside min-hide-distance or combat grace.
+            if (isExemptFromHiding(observerState, state, cfg, serverTick)) {
                 hiddenStreaks.remove(key);
                 desiredForObserver.put(state.entityId, Boolean.TRUE);
                 continue;
             }
+
+            double distanceSquared = distanceSquared(observerState, state);
             if (distanceSquared >= hardHideSq) {
-                // [FIX] Đặt FALSE để RehydrationHandler thực sự gọi hideEntity() trước khi thu hồi key.
                 hiddenStreaks.remove(key);
                 desiredForObserver.put(state.entityId, Boolean.FALSE);
                 continue;
             }
 
-            // [UX] Hysteresis khoảng cách: nếu đang bị ẩn và nằm trong [max, max+hysteresis], giữ ẩn.
             Boolean previous = desiredForObserver.get(state.entityId);
             if (distanceSquared >= maxDistanceSq && (previous == null || !previous)) {
                 desiredForObserver.put(state.entityId, Boolean.FALSE);
@@ -616,8 +661,6 @@ public final class VisibilityTracker {
 
             boolean forceImmediate = false;
             if (previous == null) {
-                // [SEC-FIX] Mặc định FALSE (fail-closed) thay vì TRUE để bịt lỗ hổng rò rỉ gói SPAWN
-                // ban đầu tới cache ESP của client. Raytrace ưu tiên tức thì sẽ mở lại ngay ở tick sau.
                 desiredForObserver.put(state.entityId, Boolean.FALSE);
                 forceImmediate = true;
             }
@@ -625,8 +668,7 @@ public final class VisibilityTracker {
             submitTrace(observerState, state, cfg, forceImmediate);
         }
 
-        // [FIX] Đánh dấu FALSE cho các entity từng theo dõi nhưng đã văng ra khỏi tầm / đổi world
-        // và CHỈ xóa khỏi map khi RehydrationHandler đã DESTROYED xong (hoặc entity đã chết).
+        // Clean up entities that moved out of tracking range or changed worlds.
         for (Map.Entry<Integer, Boolean> entry : desiredForObserver.entrySet()) {
             int entityId = entry.getKey();
             EntityState state = entities.get(entityId);
@@ -647,10 +689,9 @@ public final class VisibilityTracker {
             }
 
             double dSq = distanceSquared(observerState, state);
-            if (dSq >= hardHideSq) {
+            if (dSq >= hardHideSq && !isExemptFromHiding(observerState, state, cfg, serverTick)) {
                 if (clientState == ClientState.DESTROYED || clientState == ClientState.UNKNOWN
                         || (!cfg.isSendExplicitDestroy() && clientState == ClientState.FILTERED)) {
-                    // Đã gửi ENTITY_DESTROY (hoặc chưa từng spawn / tắt explicit destroy) — thu hồi an toàn!
                     desiredForObserver.remove(entityId);
                     stateForObserver.remove(entityId);
                     long key = pairKey(observerState.entityId, entityId);
@@ -663,17 +704,12 @@ public final class VisibilityTracker {
         }
     }
 
-    /**
-     * Đẩy tác vụ raytrace DDA bất đồng bộ vào worker pool.
-     */
     private void submitTrace(ObserverState observerState, EntityState state,
                              CheatConfig cfg, boolean forceImmediate) {
         long key = pairKey(observerState.entityId, state.entityId);
         long now = System.nanoTime();
 
         if (!forceImmediate) {
-            // [PERF] Throttle mục tiêu phía sau lưng ở chu kỳ dài hơn để giảm ~35-50% CPU
-            // mà vẫn an toàn khi dùng góc nhìn thứ 3 (F5) hoặc quay chuột đột ngột.
             long intervalMillis = isInFrontHemisphere(observerState, state)
                     ? cfg.getMinTraceIntervalMillis()
                     : cfg.getRearTraceIntervalMillis();
@@ -691,12 +727,15 @@ public final class VisibilityTracker {
         UUID observerId = observerState.uuid;
         int targetId = state.entityId;
         int debounceTicks = cfg.getHideDebounceTicks();
-        // Giới hạn ping tối đa tránh cheater dùng fake-lag để nới rộng vùng dự đoán pop-in.
+
+        // Velocity peek lead (~150-200ms baseline + clamped latency compensation).
         int clampedPing = Math.min(observerState.pingMs, cfg.getPredictionMaxPingMs());
-        double leadTicks = ((clampedPing * 0.5D + 50.0D) / 50.0D) * cfg.getPredictionMultiplier();
+        double leadMs = Math.min(250.0D, cfg.getPeekLeadMs() + (clampedPing * 0.25D));
+        double leadTicks = (leadMs / 50.0D) * cfg.getPredictionMultiplier();
         double maxPad = cfg.getPredictionMaxPadding();
 
         occlusion.submitRefresh(() -> {
+            long startNanos = System.nanoTime();
             try {
                 boolean visible = computeVisibility(observerState, state, leadTicks, maxPad);
                 ConcurrentHashMap<Integer, Boolean> desiredForObserver = desired.get(observerId);
@@ -704,7 +743,7 @@ public final class VisibilityTracker {
                     return;
                 }
                 if (visible) {
-                    // [UX] Chuyển ẨN -> HIỆN luôn diễn ra tức thì (0 tick debounce).
+                    // HIDDEN -> VISIBLE transitions apply immediately (0 tick debounce).
                     hiddenStreaks.remove(key);
                     desiredForObserver.put(targetId, Boolean.TRUE);
                 } else {
@@ -713,7 +752,6 @@ public final class VisibilityTracker {
                         hiddenStreaks.remove(key);
                         desiredForObserver.put(targetId, Boolean.FALSE);
                     } else {
-                        // [UX] Debounce ngắn khi VISIBLE -> HIDDEN chống nhấp nháy ở góc tường.
                         int streak = hiddenStreaks.merge(key, 1, Integer::sum);
                         if (streak >= debounceTicks) {
                             hiddenStreaks.remove(key);
@@ -722,13 +760,17 @@ public final class VisibilityTracker {
                     }
                 }
             } finally {
+                occlusion.recordScanDurationNanos(System.nanoTime() - startNanos);
                 pendingTraces.remove(key);
             }
         });
     }
 
-    private boolean computeVisibility(ObserverState observer, EntityState target,
-                                      double leadTicks, double maxPad) {
+    /**
+     * Pure raytrace computation usable on worker threads and in unit tests.
+     */
+    public boolean computeVisibility(ObserverState observer, EntityState target,
+                                     double leadTicks, double maxPad) {
         BoundingBoxSampler.Sample sample = BoundingBoxSampler.threadLocalSample();
         sample.setObserver(observer.eyeX, observer.eyeY, observer.eyeZ);
         BoundingBoxSampler.sampleEntity(
@@ -742,17 +784,14 @@ public final class VisibilityTracker {
         double obsSpeedSq = (observer.vx * observer.vx)
                 + (observer.vy * observer.vy)
                 + (observer.vz * observer.vz);
-        boolean tryPredEye = obsSpeedSq > 0.0025D; // > 0.05 block/tick
+        boolean tryPredEye = obsSpeedSq > 0.0025D;
         double predEyeX = observer.eyeX;
         double predEyeY = observer.eyeY;
         double predEyeZ = observer.eyeZ;
         if (tryPredEye) {
-            double shiftX = clamp(observer.vx * leadTicks, -maxPad, maxPad);
-            double shiftY = clamp(observer.vy * leadTicks, -maxPad * 0.5D, maxPad * 0.5D);
-            double shiftZ = clamp(observer.vz * leadTicks, -maxPad, maxPad);
-            predEyeX += shiftX;
-            predEyeY += shiftY;
-            predEyeZ += shiftZ;
+            predEyeX += clamp(observer.vx * leadTicks, -maxPad, maxPad);
+            predEyeY += clamp(observer.vy * leadTicks, -maxPad * 0.5D, maxPad * 0.5D);
+            predEyeZ += clamp(observer.vz * leadTicks, -maxPad, maxPad);
         }
         return occlusion.traceWithPrediction(
                 observer.worldId,
@@ -772,11 +811,11 @@ public final class VisibilityTracker {
     }
 
     private static double clamp(double v, double min, double max) {
-        return v < min ? min : (Math.min(v, max));
+        return v < min ? min : Math.min(v, max);
     }
 
     /* ------------------------------------------------------------------ */
-    /* Cleanup & Lifecycle (Memory-leak free)                              */
+    /* Cleanup & lifecycle                                                 */
     /* ------------------------------------------------------------------ */
 
     public void removeEntity(Entity entity) {
@@ -788,6 +827,7 @@ public final class VisibilityTracker {
     public void removeEntityById(int entityId) {
         entities.remove(entityId);
         currentTickEntities.remove(entityId);
+        metadataCache.remove(entityId);
         for (ConcurrentHashMap<Integer, Boolean> map : desired.values()) {
             map.remove(entityId);
         }
@@ -796,9 +836,6 @@ public final class VisibilityTracker {
         }
     }
 
-    /**
-     * [FIX] Chỉ dọn dữ liệu của riêng observer này (không còn gọi clear() xóa toàn server!).
-     */
     public void removeObserver(UUID uuid) {
         if (uuid == null) {
             return;
@@ -807,6 +844,7 @@ public final class VisibilityTracker {
         exemptObservers.remove(uuid);
         desired.remove(uuid);
         clientStates.remove(uuid);
+        combatTracker.remove(uuid);
 
         Integer obsEntityId = observerEntityIds.remove(uuid);
         if (obsEntityId != null) {
@@ -817,9 +855,6 @@ public final class VisibilityTracker {
         }
     }
 
-    /**
-     * Reset trạng thái tầm nhìn của 1 người chơi duy nhất khi đổi world (không ảnh hưởng người khác).
-     */
     public void resetObserverForWorldChange(UUID uuid) {
         if (uuid == null) {
             return;
@@ -835,18 +870,6 @@ public final class VisibilityTracker {
         }
     }
 
-    public void clearEntities() {
-        entities.clear();
-        currentTickEntities.clear();
-        desired.clear();
-        lastTraceTime.clear();
-        pendingTraces.clear();
-        hiddenStreaks.clear();
-    }
-
-    /**
-     * [MEM-FIX] Thu hồi triệt để các entity đã quá hạn và toàn bộ key rác trong các map phụ.
-     */
     public void pruneStaleEntities() {
         long threshold = System.currentTimeMillis() - 10_000L;
         Set<Integer> removedIds = new HashSet<>();
@@ -859,6 +882,9 @@ public final class VisibilityTracker {
         });
 
         if (!removedIds.isEmpty()) {
+            for (Integer id : removedIds) {
+                metadataCache.remove(id);
+            }
             for (ConcurrentHashMap<Integer, Boolean> map : desired.values()) {
                 map.keySet().removeAll(removedIds);
             }
@@ -870,9 +896,9 @@ public final class VisibilityTracker {
             pendingTraces.keySet().removeIf(k -> removedIds.contains((int) (long) k));
         }
 
-        // Phòng hờ trường hợp entity bị xóa qua removeEntityById mà chưa sweep lastTraceTime.
         lastTraceTime.keySet().removeIf(k -> !entities.containsKey((int) (long) k));
         hiddenStreaks.keySet().removeIf(k -> !entities.containsKey((int) (long) k));
+        combatTracker.prune(currentServerTick, configRef.get().getCombatGraceTicks());
     }
 
     /* ------------------------------------------------------------------ */
@@ -891,12 +917,8 @@ public final class VisibilityTracker {
         return entities.get(entityId);
     }
 
-    public boolean shouldTrack(EntityState state) {
-        return shouldTrack(state, configRef.get());
-    }
-
     public boolean shouldTrack(EntityState state, CheatConfig cfg) {
-        if (state == null) {
+        if (state == null || cfg == null) {
             return false;
         }
         if (state.player) {
@@ -904,6 +926,15 @@ public final class VisibilityTracker {
         }
         if (state.item) {
             return cfg.isHideItems();
+        }
+        if (state.armorStand) {
+            return cfg.isHideArmorStands();
+        }
+        if (state.itemFrame) {
+            return cfg.isHideItemFrames();
+        }
+        if (state.chestMinecart) {
+            return cfg.isHideChestMinecarts();
         }
         if (state.living) {
             return cfg.isHideMobs();
@@ -934,6 +965,32 @@ public final class VisibilityTracker {
         clientStates.computeIfAbsent(observer, ignored -> new ConcurrentHashMap<>()).put(entityId, state);
     }
 
+    public Set<Integer> getHiddenEntityIdsFor(UUID observer) {
+        ConcurrentHashMap<Integer, ClientState> states = clientStates.get(observer);
+        if (states == null || states.isEmpty()) {
+            return Set.of();
+        }
+        Set<Integer> hidden = new HashSet<>();
+        for (Map.Entry<Integer, ClientState> entry : states.entrySet()) {
+            if (entry.getValue() == ClientState.DESTROYED) {
+                hidden.add(entry.getKey());
+            }
+        }
+        return hidden;
+    }
+
+    public int getHiddenEntityPairCount() {
+        int count = 0;
+        for (ConcurrentHashMap<Integer, ClientState> map : clientStates.values()) {
+            for (ClientState state : map.values()) {
+                if (state == ClientState.DESTROYED) {
+                    count++;
+                }
+            }
+        }
+        return count;
+    }
+
     public void forgetObserverState(UUID observer) {
         if (observer == null) {
             return;
@@ -944,23 +1001,12 @@ public final class VisibilityTracker {
         }
     }
 
-    /**
-     * [MAIN THREAD ONLY] Tra cứu live Entity O(1) thay cho vòng lặp tuyến tính cũ.
-     */
+    /** Main thread only: O(1) lookup of live entity captured during the current tick. */
     public Entity getLiveEntity(int entityId) {
         return currentTickEntities.get(entityId);
     }
 
-    public boolean isContainerVisible(Player observer, BlockPosition position) {
-        if (observer == null || position == null) {
-            return true;
-        }
-        return isContainerVisible(observer.getUniqueId(), position.getX(), position.getY(), position.getZ());
-    }
-
-    /**
-     * Netty-safe container visibility check (dùng 7 điểm quanh block, không gọi Bukkit API).
-     */
+    /** Netty-safe container visibility check (7-point block DDA). */
     public boolean isContainerVisible(UUID observerId, int blockX, int blockY, int blockZ) {
         CheatConfig cfg = configRef.get();
         if (!cfg.isHideContainers()) {
@@ -975,7 +1021,7 @@ public final class VisibilityTracker {
         double dz = obs.eyeZ - (blockZ + 0.5D);
         double distSq = (dx * dx) + (dy * dy) + (dz * dz);
 
-        double vis = cfg.getAlwaysVisibleDistance();
+        double vis = cfg.getMinHideDistance();
         if (distSq <= vis * vis) {
             return true;
         }
@@ -986,9 +1032,7 @@ public final class VisibilityTracker {
         return occlusion.isBlockVisible(obs.worldId, obs.eyeX, obs.eyeY, obs.eyeZ, blockX, blockY, blockZ);
     }
 
-    /**
-     * [NEW] Netty-safe check cho gói tin âm thanh, particle, world event và block break animation.
-     */
+    /** Netty-safe visibility check for sound, world event, particle, and crack-animation packets. */
     public boolean isPositionVisible(UUID observerId, double x, double y, double z, double alwaysVisibleDist) {
         CheatConfig cfg = configRef.get();
         ObserverState obs = observers.get(observerId);
@@ -1007,13 +1051,10 @@ public final class VisibilityTracker {
             return false;
         }
         return occlusion.isRayClear(obs.worldId, obs.eyeX, obs.eyeY, obs.eyeZ, x, y, z,
-                (int) Math.floor(x), (int) Math.floor(y), (int) Math.floor(z), true);
+                VoxelDDA.floor(x), VoxelDDA.floor(y), VoxelDDA.floor(z), true);
     }
 
-    /**
-     * [FIX] Khoảng cách bình phương giữa observer và entity.
-     */
-    private static double distanceSquared(ObserverState observer, EntityState target) {
+    public static double distanceSquared(ObserverState observer, EntityState target) {
         if (!observer.worldId.equals(target.worldId)) {
             return Double.MAX_VALUE;
         }
@@ -1023,40 +1064,21 @@ public final class VisibilityTracker {
         return (dx * dx) + (dy * dy) + (dz * dz);
     }
 
-    public double distanceSquared(Player observer, EntityState target) {
-        ObserverState obs = observers.get(observer.getUniqueId());
-        if (obs == null || target == null) {
-            return Double.MAX_VALUE;
-        }
-        return distanceSquared(obs, target);
-    }
-
-    /**
-     * [FIX] Đóng gói bijective không va chạm: 32 bit cao = observerEntityId, 32 bit thấp = targetEntityId.
-     */
     public static long pairKey(int observerEntityId, int targetEntityId) {
         return (((long) observerEntityId) << 32) | (targetEntityId & 0xFFFFFFFFL);
     }
 
-    public CheatConfig getConfig() {
-        return configRef.get();
-    }
-
-    public OcclusionEngine getOcclusion() {
-        return occlusion;
-    }
-
-    public VisibilityCache getCache() {
-        return cache;
-    }
-
-    public int getTrackedEntityCount() {
-        return entities.size();
-    }
-
-    public int getObserverCount() {
-        return observers.size();
-    }
+    public CheatConfig getConfig() { return configRef.get(); }
+    public OcclusionEngine getOcclusion() { return occlusion; }
+    public WorldBlockCache getBlockCache() { return occlusion.getBlockCache(); }
+    public VoxelDDA getVoxelDda() { return occlusion.getVoxelDda(); }
+    public VisibilityCache getCache() { return cache; }
+    public CombatTracker getCombatTracker() { return combatTracker; }
+    public AdaptiveMsptThrottle getMsptThrottle() { return msptThrottle; }
+    public EntityMetadataCache getMetadataCache() { return metadataCache; }
+    public int getTrackedEntityCount() { return entities.size(); }
+    public int getObserverCount() { return observers.size(); }
+    public long getCurrentServerTick() { return currentServerTick; }
 
     public void shutdown() {
         occlusion.shutdown();
@@ -1073,5 +1095,7 @@ public final class VisibilityTracker {
         spatialGrid.clear();
         roundChunkCache.clear();
         activeChunks.clear();
+        combatTracker.clear();
+        metadataCache.clear();
     }
 }

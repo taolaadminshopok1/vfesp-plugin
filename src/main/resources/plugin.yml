@@ -1,23 +1,31 @@
 name: AntiESPFreecam
 version: ${project.version}
 main: com.bakicode.antiespfreecam.AntiESPFreecam
-api-version: '1.20'
+api-version: '1.21'
 author: bakicode
-description: Neutralises client-side ESP and freecam exploitation on Paper/Purpur 1.20.2 - 1.21.x
+description: Zero-GC PacketEvents 2.x Anti-ESP and Anti-Freecam engine for Paper/Purpur 1.21.x
 depend:
-  - ProtocolLib
+  - packetevents
+softdepend:
+  - VNIAC
+  - AntiXag
+  - floodgate
+  - ViaVersion
 commands:
-  antiespfreecam:
-    description: AntiESPFreecam administration commands.
-    usage: /antiespfreecam <reload|status>
-    permission: antiespfreecam.admin
+  vfesp:
+    description: AntiESPFreecam administration and diagnostics command.
+    usage: /vfesp <status|doctor|stats|reload|toggle>
+    aliases:
+      - antiespfreecam
+      - aef
+    permission: vfesp.admin
 permissions:
-  antiespfreecam.admin:
-    description: Allows reloading and inspecting the AntiESPFreecam configuration.
+  vfesp.admin:
+    description: Allows running /vfesp administration, diagnostics, reload, and world toggle commands.
     default: op
-  antiespfreecam.alerts:
-    description: Receives alerts when a player triggers a freecam check.
+  vfesp.alerts:
+    description: Receives throttled staff alerts when a player triggers Anti-Freecam checks.
     default: op
-  antiespfreecam.bypass:
-    description: Exempts a player from every AntiESPFreecam check.
+  vfesp.bypass:
+    description: Exempts a player from Anti-ESP culling and Anti-Freecam checks.
     default: false

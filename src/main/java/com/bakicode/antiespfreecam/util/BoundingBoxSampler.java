@@ -1,74 +1,50 @@
 package com.bakicode.antiespfreecam.util;
 
 /**
- * [PERF / UX] Bộ lấy mẫu đa điểm zero-GC trên Bounding Box của Entity và Block Container.
+ * Zero-GC multi-point AABB sampler backed by a {@link ThreadLocal} primitive coordinate buffer.
  *
- * <p>Các cải tiến chính so với bản gốc:</p>
- * <ul>
- *   <li>Dùng mảng nguyên thủy {@code double[]} + {@link ThreadLocal} scratch buffer thay vì cấp
- *       phát {@code new Sample()} + {@code 6 x new Vector()} mỗi lần raytrace (giảm rác GC ~100%).</li>
- *   <li>Tăng lên 12 điểm thông minh theo cạnh silhouette vuông góc với hướng nhìn (sửa lỗi chỉ
- *       lấy 2 góc cố định gây ẩn nhầm khi peek ngang qua góc tường ở trục +X/-Z hoặc -X/+Z).</li>
- *   <li>Bổ sung dự đoán vị trí theo vận tốc + ping (chống pop-in khi PvP nhanh, ném Ender Pearl
- *       hoặc bay Elytra), có giới hạn trần để tránh fake-lag exploit.</li>
- *   <li>Sắp xếp điểm dễ nhìn thấy nhất lên đầu (đầu, thân, 2 mép vai) để raytracer short-circuit
- *       nhanh ở tia 1–2 trong đa số trường hợp nhìn thấy.</li>
- * </ul>
+ * <p>Generates center, eye/head, feet, all 8 AABB corners, silhouette shoulder points, and
+ * velocity-predicted peek samples so legitimate corner peeks never suffer pop-in while keeping
+ * allocation rate at strictly zero on worker and Netty threads.</p>
  */
 public final class BoundingBoxSampler {
 
-    /** Số điểm tối đa trên buffer (12 cho entity, 7 cho container block). */
-    public static final int MAX_SAMPLES = 12;
+    public static final int MAX_SAMPLES = 16;
 
-    /** Scratch buffer tái sử dụng theo từng worker/Netty thread (không cấp phát mỗi tick). */
     private static final ThreadLocal<Sample> THREAD_LOCAL_SAMPLE = ThreadLocal.withInitial(Sample::new);
 
-    /** Đệm nhỏ cho sai số biên hitbox để tránh ẩn nhầm khi mới thò vai/chân sát tường. */
-    private static final double BASE_EPSILON = 0.04D;
+    /** Small margin to avoid clipping edge peeks right next to a corner block. */
+    private static final double EDGE_EPSILON = 0.03D;
 
     private BoundingBoxSampler() {
         throw new AssertionError("Utility class");
     }
 
-    /**
-     * Lấy buffer scratch dùng lại theo luồng hiện tại (zero allocation).
-     */
     public static Sample threadLocalSample() {
         return THREAD_LOCAL_SAMPLE.get();
     }
 
     /**
-     * Lấy mẫu đa điểm cho Entity có bù dự đoán vận tốc & ping chống pop-in.
+     * Populates {@code sample} with entity AABB points (center, eye, feet, all 8 corners,
+     * silhouette shoulders, and velocity-predicted lead).
      *
-     * @param minX,minY,minZ,maxX,maxY,maxZ hộp va chạm hiện tại
-     * @param headY tọa độ Y mắt/đầu thực của entity
-     * @param vx,vy,vz vận tốc hiện tại của entity (blocks/tick)
-     * @param leadTicks số tick dự đoán phía trước (đã clamp theo max ping & multiplier)
-     * @param maxPadding trần mở rộng theo vận tốc (blocks, chống fake-lag / packet abuse)
-     * @param sample buffer đích tái sử dụng
+     * @param minX,minY,minZ,maxX,maxY,maxZ target AABB bounds
+     * @param headY                         exact world eye/head Y coordinate
+     * @param vx,vy,vz                      target velocity in blocks per tick
+     * @param leadTicks                     velocity lead time in ticks (e.g., 175ms -> 3.5 ticks)
+     * @param maxLeadBlocks                 hard clamp on velocity lead distance (blocks)
+     * @param sample                        reusable scratch buffer
+     * @return number of points populated
      */
     public static int sampleEntity(double minX, double minY, double minZ,
                                    double maxX, double maxY, double maxZ,
                                    double headY,
                                    double vx, double vy, double vz,
-                                   double leadTicks, double maxPadding,
+                                   double leadTicks, double maxLeadBlocks,
                                    Sample sample) {
         if (sample == null) {
             return 0;
         }
-
-        // [UX] Dự đoán độ dời theo vận tốc (mở rộng bất đối xứng về hướng di chuyển, có clamp trần).
-        double shiftX = clamp(vx * leadTicks, -maxPadding, maxPadding);
-        double shiftY = clamp(vy * leadTicks, -maxPadding * 0.5D, maxPadding * 0.5D);
-        double shiftZ = clamp(vz * leadTicks, -maxPadding, maxPadding);
-
-        // Giữ nguyên phía gốc + mở rộng theo hướng vận tốc để không bị trễ khi strafe hoặc peek nhanh.
-        double pMinX = minX - BASE_EPSILON + Math.min(0.0D, shiftX);
-        double pMaxX = maxX + BASE_EPSILON + Math.max(0.0D, shiftX);
-        double pMinY = minY - BASE_EPSILON + Math.min(0.0D, shiftY);
-        double pMaxY = maxY + BASE_EPSILON + Math.max(0.0D, shiftY);
-        double pMinZ = minZ - BASE_EPSILON + Math.min(0.0D, shiftZ);
-        double pMaxZ = maxZ + BASE_EPSILON + Math.max(0.0D, shiftZ);
 
         double centerX = (minX + maxX) * 0.5D;
         double centerY = (minY + maxY) * 0.5D;
@@ -76,63 +52,84 @@ public final class BoundingBoxSampler {
 
         double effectiveHeadY = headY;
         if (!Double.isFinite(effectiveHeadY) || effectiveHeadY <= minY || effectiveHeadY > maxY + 0.5D) {
-            effectiveHeadY = maxY - 0.1D;
+            effectiveHeadY = maxY - 0.08D;
         }
         double feetY = minY + 0.08D;
 
-        // [FIX] Tính vector ngang (rightX, rightZ) vuông góc với hướng observer -> target
-        // để luôn lấy mẫu đúng 2 mép vai trái/phải thực tế dù đứng ở góc nào.
-        double toTargetX = centerX - sample.observerX;
-        double toTargetZ = centerZ - sample.observerZ;
-        double horizLenSq = (toTargetX * toTargetX) + (toTargetZ * toTargetZ);
-        double halfWidth = Math.max(0.2D, Math.max(maxX - minX, maxZ - minZ) * 0.5D) + BASE_EPSILON;
+        double shiftX = clamp(vx * leadTicks, -maxLeadBlocks, maxLeadBlocks);
+        double shiftY = clamp(vy * leadTicks, -maxLeadBlocks * 0.5D, maxLeadBlocks * 0.5D);
+        double shiftZ = clamp(vz * leadTicks, -maxLeadBlocks, maxLeadBlocks);
+
+        // Raw AABB corners with subtle epsilon padding
+        double cMinX = minX - EDGE_EPSILON;
+        double cMaxX = maxX + EDGE_EPSILON;
+        double cMinY = minY + 0.05D;
+        double cMaxY = maxY - 0.05D;
+        if (cMaxY < cMinY) {
+            cMinY = minY;
+            cMaxY = maxY;
+        }
+        double cMinZ = minZ - EDGE_EPSILON;
+        double cMaxZ = maxZ + EDGE_EPSILON;
+
+        // Order corners facing the observer first for faster raytrace short-circuiting.
+        double nearX = (sample.observerX >= centerX) ? cMaxX : cMinX;
+        double farX = (sample.observerX >= centerX) ? cMinX : cMaxX;
+        double nearZ = (sample.observerZ >= centerZ) ? cMaxZ : cMinZ;
+        double farZ = (sample.observerZ >= centerZ) ? cMinZ : cMaxZ;
+
+        // Horizontal perpendicular shoulder vector for diagonal wall peeks
+        double toX = centerX - sample.observerX;
+        double toZ = centerZ - sample.observerZ;
+        double horizLenSq = (toX * toX) + (toZ * toZ);
+        double halfWidth = Math.max(0.2D, Math.max(maxX - minX, maxZ - minZ) * 0.5D) + EDGE_EPSILON;
         double rightX;
         double rightZ;
         if (horizLenSq > 1.0E-8D) {
             double invLen = 1.0D / Math.sqrt(horizLenSq);
-            rightX = -toTargetZ * invLen * halfWidth;
-            rightZ = toTargetX * invLen * halfWidth;
+            rightX = -toZ * invLen * halfWidth;
+            rightZ = toX * invLen * halfWidth;
         } else {
             rightX = halfWidth;
             rightZ = 0.0D;
         }
 
-        // [FIX] Sửa lỗi điểm FRONT vượt quá lưng mục tiêu khi đứng quá gần (clamp <= 40% khoảng cách).
-        double frontX = centerX;
-        double frontZ = centerZ;
-        if (horizLenSq > 1.0E-8D) {
-            double horizLen = Math.sqrt(horizLenSq);
-            double pull = Math.min(0.32D, horizLen * 0.4D);
-            frontX = centerX - (toTargetX / horizLen) * pull;
-            frontZ = centerZ - (toTargetZ / horizLen) * pull;
-        }
-
         int n = 0;
-        // Thứ tự tối ưu cho short-circuit: điểm dễ thấy nhất kiểm tra trước.
-        n = sample.set(n, centerX, effectiveHeadY, centerZ);                // 0: Đầu
-        n = sample.set(n, centerX, centerY, centerZ);                       // 1: Ngực/Tâm
-        n = sample.set(n, centerX + rightX, effectiveHeadY, centerZ + rightZ); // 2: Mép vai phải
-        n = sample.set(n, centerX - rightX, effectiveHeadY, centerZ - rightZ); // 3: Mép vai trái
-        n = sample.set(n, frontX, effectiveHeadY, frontZ);                  // 4: Trước mặt (cạnh mép tường)
-        n = sample.set(n, centerX, feetY, centerZ);                         // 5: Chân giữa
-        n = sample.set(n, centerX + rightX, centerY, centerZ + rightZ);     // 6: Ngực phải
-        n = sample.set(n, centerX - rightX, centerY, centerZ - rightZ);     // 7: Ngực trái
-        n = sample.set(n, centerX + rightX, feetY, centerZ + rightZ);       // 8: Chân phải
-        n = sample.set(n, centerX - rightX, feetY, centerZ - rightZ);       // 9: Chân trái
-        // 10: Vị trí đầu dự đoán theo vận tốc (chống pop-in khi lao ra khỏi góc / ném Pearl / Elytra).
-        n = sample.set(n, centerX + shiftX, effectiveHeadY + shiftY, centerZ + shiftZ);
-        // 11: Góc hộp dự đoán xa phía hướng về observer để xử lý chênh độ cao lớn / slab / cầu thang.
-        double cornerX = (sample.observerX >= centerX) ? pMaxX : pMinX;
-        double cornerZ = (sample.observerZ >= centerZ) ? pMaxZ : pMinZ;
-        n = sample.set(n, cornerX, pMaxY, cornerZ);
+        // Priority core points: eye, center, feet
+        n = sample.set(n, centerX, effectiveHeadY, centerZ);
+        n = sample.set(n, centerX, centerY, centerZ);
+        n = sample.set(n, centerX, feetY, centerZ);
 
+        // Silhouette shoulders at eye height
+        n = sample.set(n, centerX + rightX, effectiveHeadY, centerZ + rightZ);
+        n = sample.set(n, centerX - rightX, effectiveHeadY, centerZ - rightZ);
+
+        // All 8 AABB corners (top 4 then bottom 4, near-side first)
+        n = sample.set(n, nearX, cMaxY, nearZ);
+        n = sample.set(n, nearX, cMaxY, farZ);
+        n = sample.set(n, farX, cMaxY, nearZ);
+        n = sample.set(n, farX, cMaxY, farZ);
+
+        n = sample.set(n, nearX, cMinY, nearZ);
+        n = sample.set(n, nearX, cMinY, farZ);
+        n = sample.set(n, farX, cMinY, nearZ);
+        n = sample.set(n, farX, cMinY, farZ);
+
+        // Record predicted target shift separately so VoxelDDA can validate against wall clipping
+        sample.predictedShiftX = shiftX;
+        sample.predictedShiftY = shiftY;
+        sample.predictedShiftZ = shiftZ;
+        sample.baseCenterX = centerX;
+        sample.baseCenterY = centerY;
+        sample.baseCenterZ = centerZ;
+        sample.baseHeadY = effectiveHeadY;
         sample.count = n;
         return n;
     }
 
     /**
-     * [FIX] Lấy mẫu 7 điểm cho Block Container (tâm + 6 tâm mặt inset 0.05 block) để rương cạnh
-     * cầu thang/nửa block không bị ẩn nhầm khi tia tới tâm bị che nhưng vẫn thấy mặt trước.
+     * Samples 7 points on a 1x1x1 block (center + 6 face centers inset by 0.05) for container
+     * and block-interaction line-of-sight checks.
      */
     public static int sampleBlock(int blockX, int blockY, int blockZ, Sample sample) {
         if (sample == null) {
@@ -151,6 +148,9 @@ public final class BoundingBoxSampler {
         n = sample.set(n, cx, cy - off, cz);
         n = sample.set(n, cx, cy, cz + off);
         n = sample.set(n, cx, cy, cz - off);
+        sample.predictedShiftX = 0.0D;
+        sample.predictedShiftY = 0.0D;
+        sample.predictedShiftZ = 0.0D;
         sample.count = n;
         return n;
     }
@@ -166,7 +166,7 @@ public final class BoundingBoxSampler {
     }
 
     /**
-     * Buffer tọa độ nguyên thủy không cấp phát object phụ khi chạy trong hot loop.
+     * Reusable primitive coordinate buffer (zero heap allocation in hot loops).
      */
     public static final class Sample {
         private final double[] xs = new double[MAX_SAMPLES];
@@ -177,6 +177,14 @@ public final class BoundingBoxSampler {
         private double observerX;
         private double observerY;
         private double observerZ;
+
+        private double baseCenterX;
+        private double baseCenterY;
+        private double baseCenterZ;
+        private double baseHeadY;
+        private double predictedShiftX;
+        private double predictedShiftY;
+        private double predictedShiftZ;
 
         public void setObserver(double x, double y, double z) {
             this.observerX = x;
@@ -217,6 +225,40 @@ public final class BoundingBoxSampler {
 
         public double observerZ() {
             return observerZ;
+        }
+
+        public double baseCenterX() {
+            return baseCenterX;
+        }
+
+        public double baseCenterY() {
+            return baseCenterY;
+        }
+
+        public double baseCenterZ() {
+            return baseCenterZ;
+        }
+
+        public double baseHeadY() {
+            return baseHeadY;
+        }
+
+        public double predictedShiftX() {
+            return predictedShiftX;
+        }
+
+        public double predictedShiftY() {
+            return predictedShiftY;
+        }
+
+        public double predictedShiftZ() {
+            return predictedShiftZ;
+        }
+
+        public boolean hasPredictedShift() {
+            return (predictedShiftX * predictedShiftX)
+                    + (predictedShiftY * predictedShiftY)
+                    + (predictedShiftZ * predictedShiftZ) > 0.0025D;
         }
     }
 }

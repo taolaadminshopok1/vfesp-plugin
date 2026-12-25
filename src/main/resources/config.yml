@@ -1,85 +1,116 @@
-# AntiESPFreecam configuration (Hardened & TPS-Optimized for Paper/Purpur 1.20.2 - 1.21.x)
+# AntiESPFreecam v2.0.0 Configuration (Paper/Purpur 1.21.x + PacketEvents 2.x)
 #
-# Lưu ý cho Ore X-Ray / Base-Finder qua block palette:
-# Chunk buffer (PalettedContainer) vẫn chứa block state (chest/ore/shulker). Hãy bật kèm
-# Paper built-in Anti-Xray (config/paper-world-defaults.yml -> anti-xray.enabled: true,
-# engine-mode: 2 hoặc 3) để che giấu block state thô trong chunk data.
+# Note on block-palette X-Ray / Base-Finder:
+# Enable Paper built-in anti-xray (config/paper-world-defaults.yml -> anti-xray.enabled: true,
+# engine-mode: 2 or 3) alongside AntiESPFreecam to mask raw block states in chunk packets.
+
+# Command and alert language: "en" (English) or "vi" (Vietnamese).
+language: en
 
 esp:
-  # Bật/tắt toàn bộ engine Anti-ESP.
+  # Master toggle for the Anti-ESP occlusion engine.
   enabled: true
-  # Ẩn người chơi bị che khuất.
+
+  # Target entity categories subject to occlusion culling.
   hide-players: true
-  # Ẩn mob (hostile/passive) bị che khuất.
   hide-mobs: true
-  # [NEW] Ẩn vật phẩm rơi (Item ESP) bị che khuất. Mặc định false để giảm tải nếu server farm lớn.
   hide-items: false
-  # Ẩn gói tin container (BLOCK_ACTION, TILE_ENTITY_DATA) bị che khuất.
+  hide-armor-stands: true
+  hide-item-frames: true
+  hide-chest-minecarts: true
+
+  # Hide occluded container block actions / block entity updates and scrub sensitive chunk NBT.
   hide-containers: true
-  # [NEW] Lọc rò rỉ tọa độ qua âm thanh/hiệu ứng/particle phía sau tường (Sound ESP).
-  filter-audio-particles: true
-  # [NEW] Khoảng cách tối thiểu luôn cho nghe âm thanh/event dù bị tường che (giữ UX PvP).
-  audio-always-visible-distance: 6.0
-  # [NEW] Xóa trường NBT nhạy cảm (additionalData: Items/Lock/CustomName) của container bị che
-  # trong MAP_CHUNK. An toàn hơn việc xóa hẳn BlockEntityInfo (không gây lỗi tàng hình rương).
   filter-chunk-block-entities: true
-  # Khoảng cách (<=) luôn hiển thị entity (bảo toàn lợi thế peek góc gần & chống pop-in PvP).
-  always-visible-distance: 3.0
-  # Khoảng cách (>=) luôn ẩn entity (chặn Radar ESP tầm xa).
+
+  # Suppress sound, world event, particle, and block-break crack leaks behind opaque walls.
+  filter-audio-particles: true
+  audio-always-visible-distance: 6.0
+
+  # Minimum distance (blocks) before occlusion culling applies.
+  # Entities within this radius are NEVER hidden (keeps close PvP responsive and avoids pop-in).
+  min-hide-distance: 8.0
+
+  # Hard maximum distance (blocks) beyond which tracked entities are always hidden (anti-radar).
   always-hidden-distance: 48.0
-  # [NEW] Vùng trễ khoảng cách (blocks): ẩn tại max+hysteresis, hiện lại tại max (chống nhấp nháy).
+
+  # Hysteresis margin (blocks) at always-hidden-distance to prevent flicker on the boundary.
   distance-hysteresis: 2.0
-  # [NEW] Số tick liên tiếp phải bị khuất trước khi hủy entity (0 = ẩn ngay, 2 = ~100ms chống flicker).
-  # Lưu ý: chuyển từ ẨN -> HIỆN luôn diễn ra tức thì (0 tick delay).
+
+  # Active PvP/combat grace window (ticks, 100 = 5s).
+  # Players inside this window are NEVER hidden, preserving fluid PvP and VNIAC coexistence.
+  combat-grace-ticks: 100
+
+  # Consecutive occluded evaluations required before hiding (0 = instant, 2 = anti-flicker).
+  # Transitions from HIDDEN -> VISIBLE are always immediate (0 tick delay).
   hide-debounce-ticks: 2
-  # [NEW] Số chunk section 16x16x16 tối đa được chụp snapshot mỗi tick khi có thay đổi block lớn (TNT).
-  max-section-captures-per-tick: 64
-  # [NEW] Thời gian (giây) giữ cache chunk section chưa được truy cập trước khi giải phóng RAM.
-  snapshot-stale-cleanup-seconds: 30
-  # Số luồng worker chạy Async DDA raytrace. Main thread không bao giờ raytrace.
-  raytrace-threads: 2
-  # Chu kỳ tối thiểu giữa 2 lần raytrace cho mục tiêu ở phía trước tầm nhìn (ms).
-  min-trace-interval-millis: 50
-  # [NEW] Chu kỳ raytrace cho mục tiêu sau lưng (ms) — giảm CPU mà vẫn an toàn khi dùng F5/xoay nhanh.
-  rear-trace-interval-millis: 150
-  # [NEW] Bù độ trễ anti-pop-in theo vận tốc + ping (giới hạn ping tối đa để chống fake-lag exploit).
+
+  # Velocity-based peek lead (milliseconds, recommended 150-200) preventing corner peek pop-in.
+  peek-lead-ms: 175
   prediction-max-ping-ms: 200
   prediction-multiplier: 1.0
   prediction-max-padding: 1.5
-  # Gửi ENTITY_DESTROY qua hideEntity() khi ẩn để client xóa hẳn entity khỏi bộ nhớ.
+
+  # Send explicit DESTROY_ENTITIES when hiding and full re-spawn resync when visible again.
   send-explicit-destroy: true
-  # Số entity tối đa xử lý theo dõi cho mỗi người quan sát (ưu tiên gần nhất trước).
+
+  # Worker pool and cache budgets.
+  raytrace-threads: 2
+  min-trace-interval-millis: 50
+  rear-trace-interval-millis: 150
+  max-section-captures-per-tick: 64
+  snapshot-stale-cleanup-seconds: 30
   max-tracked-entities-per-observer: 512
-  # Giữ tương thích config cũ (hiện trạng thái mong muốn được đọc trực tiếp từ desired map).
   cache-ttl-millis: 100
 
+  # Opt-in Metadata Anti-ESP (defeats HealthIndicators and ArmorESP without breaking shields/totems).
+  metadata-spoof:
+    enabled: false
+    players-only: true
+    spoof-health: true
+    spoof-health-value: 20.0
+    spoof-potion-particles: true
+    spoof-armor-enchant-glint: false
+    spoof-armor-durability: false
+
+performance:
+  # Dynamically stretch async scan interval (2 -> 4 -> 8 ticks) and prioritize players over
+  # passive/non-player entities when server MSPT exceeds mspt-threshold.
+  adaptive-mspt-throttle: true
+  mspt-threshold: 42.0
+  mspt-critical-threshold: 48.0
+  scan-interval-base-ticks: 2
+  scan-interval-elevated-ticks: 4
+  scan-interval-critical-ticks: 8
+
 freecam:
-  # Bật/tắt engine Anti-Freecam.
+  # Master toggle for the Anti-Freecam interaction validator.
   enabled: true
-  # Tầm tương tác mặc định chế độ Survival (sẽ ưu tiên Attribute 1.20.5+/1.21 nếu có).
+
+  # Fallback interaction ranges (1.21 BLOCK_INTERACTION_RANGE / ENTITY_INTERACTION_RANGE attributes take priority).
   survival-reach: 4.5
-  # Tầm tương tác mặc định chế độ Creative / Spectator.
   creative-reach: 5.2
-  # [NEW] Độ nới nhỏ (blocks) bù sai số ping/chuyển động khi kiểm tra reach trên server lag.
   reach-tolerance: 0.45
-  # Hủy tương tác xuyên qua khối đặc không trong suốt.
+
+  # Cancel through-wall and out-of-reach interactions from detached cameras.
   cancel-through-walls: true
-  # Hủy tương tác vượt quá tầm với thực tế từ mắt phía server.
   cancel-out-of-reach: true
-  # Ghi nhận vi phạm khi phát hiện freecam reach/phase.
+
+  # Violation tracking, throttled staff alerts, and opt-in VL kick.
   flag-on-violation: true
-  # Số lần vi phạm trước khi cảnh báo staff.
   violation-threshold: 3
-  # [NEW] Thời gian (giây) tự giảm bộ đếm vi phạm để tránh false positive cộng dồn theo giờ.
   violation-decay-seconds: 30
-  # Gửi cảnh báo cho staff có quyền antiespfreecam.alerts.
   alert-staff: true
+  alert-cooldown-millis: 2000
+  kick-enabled: false
+  kick-vl-threshold: 10
 
 exempt:
-  # Danh sách UUID được miễn toàn bộ kiểm tra.
+  # Player UUIDs exempt from all checks.
   players: []
-  # Danh sách quyền miễn kiểm tra (chỉ đọc trên Main Thread, cache sang Netty an toàn).
+  # Permissions exempt from all checks (cached on main thread for zero-Bukkit Netty reads).
   permissions:
+    - vfesp.bypass
     - antiespfreecam.bypass
-  # Danh sách world tắt toàn bộ kiểm tra.
+  # Worlds where Anti-ESP and Anti-Freecam are disabled (managed via /vfesp toggle <world>).
   blocked-worlds: []

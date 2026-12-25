@@ -5,19 +5,13 @@ $topics = @(
     'minecraft',
     'paper',
     'purpur',
-    'spigot',
-    'minecraft-server',
-    'anticheat',
+    'minecraft-plugin',
+    'packetevents',
+    'java-21',
     'anti-esp',
-    'esp',
     'freecam',
-    'anti-cheat',
-    'packet',
-    'protocollib',
-    'raytracing',
-    'plugin',
-    'gaming',
-    'java'
+    'anticheat',
+    'raytracing'
 )
 
 $body = @{ names = $topics } | ConvertTo-Json

@@ -2,36 +2,23 @@ package com.bakicode.antiespfreecam.freecam;
 
 import com.bakicode.antiespfreecam.config.CheatConfig;
 import com.bakicode.antiespfreecam.esp.VisibilityTracker;
-import org.bukkit.entity.Player;
-import org.bukkit.plugin.Plugin;
 
+import java.util.Locale;
 import java.util.UUID;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
- * [FIX / THREAD-SAFETY] Kiểm tra tầm tương tác Freecam hoàn toàn trên Netty thread mà KHÔNG
- * gọi bất kỳ Bukkit API nào.
- *
- * <p>Cải tiến so với bản gốc:</p>
- * <ul>
- *   <li>Đo khoảng cách ngắn nhất tới <b>AABB của block</b> {@code [x, x+1] x [y, y+1] x [z, z+1]}
- *       thay vì tâm block (loại bỏ false positive khi đứng sát góc/cạnh block).</li>
- *   <li>Dùng {@code blockReach / entityReach} đã đọc sẵn từ Attribute 1.20.5+/1.21 +
- *       {@code reachTolerance} bù lag nhẹ.</li>
- *   <li>Giảm vi phạm theo thời gian ({@code violationDecaySeconds}) và gửi cảnh báo staff trên
- *       Main Thread thay vì gọi {@code staff.sendMessage()} từ Netty.</li>
- * </ul>
+ * Netty-safe server-authoritative reach validator for Anti-Freecam using cached Minecraft 1.21
+ * {@code BLOCK_INTERACTION_RANGE} and {@code ENTITY_INTERACTION_RANGE} attributes.
  */
 public final class FreecamReachCheck {
 
-    private final Plugin plugin;
     private final AtomicReference<CheatConfig> configRef;
-    private final ConcurrentHashMap<UUID, ViolationBucket> violations = new ConcurrentHashMap<>();
+    private final FreecamAlertManager alertManager;
 
-    public FreecamReachCheck(Plugin plugin, AtomicReference<CheatConfig> configRef) {
-        this.plugin = plugin;
+    public FreecamReachCheck(AtomicReference<CheatConfig> configRef, FreecamAlertManager alertManager) {
         this.configRef = configRef;
+        this.alertManager = alertManager;
     }
 
     public boolean checkBlock(VisibilityTracker.ObserverState observer, int blockX, int blockY, int blockZ) {
@@ -40,7 +27,6 @@ public final class FreecamReachCheck {
             return true;
         }
 
-        // [FIX] Khoảng cách ngắn nhất từ mắt server tới hộp 1x1x1 của block.
         double distance = distanceToAabb(
                 observer.eyeX, observer.eyeY, observer.eyeZ,
                 blockX, blockY, blockZ,
@@ -50,7 +36,8 @@ public final class FreecamReachCheck {
         if (distance <= maxReach) {
             return true;
         }
-        flag(observer.uuid, observer.name, "Freecam Reach (block)", distance, maxReach, cfg);
+        String detail = String.format(Locale.ROOT, "dist=%.2f > max=%.2f", distance, maxReach);
+        alertManager.recordViolation(observer.uuid, observer.name, "Freecam Reach (block)", detail, cfg);
         return !cfg.isCancelOutOfReach();
     }
 
@@ -60,7 +47,7 @@ public final class FreecamReachCheck {
             return true;
         }
         if (!observer.worldId.equals(target.worldId)) {
-            flag(observer.uuid, observer.name, "Freecam Reach (cross-world)", Double.POSITIVE_INFINITY, 0.0D, cfg);
+            alertManager.recordViolation(observer.uuid, observer.name, "Freecam Reach (cross-world)", "world mismatch", cfg);
             return !cfg.isCancelOutOfReach();
         }
 
@@ -73,7 +60,8 @@ public final class FreecamReachCheck {
         if (distance <= maxReach) {
             return true;
         }
-        flag(observer.uuid, observer.name, "Freecam Reach (entity)", distance, maxReach, cfg);
+        String detail = String.format(Locale.ROOT, "dist=%.2f > max=%.2f", distance, maxReach);
+        alertManager.recordViolation(observer.uuid, observer.name, "Freecam Reach (entity)", detail, cfg);
         return !cfg.isCancelOutOfReach();
     }
 
@@ -86,75 +74,15 @@ public final class FreecamReachCheck {
         return Math.sqrt((dx * dx) + (dy * dy) + (dz * dz));
     }
 
-    public void flag(UUID uuid, String playerName, String type,
-                     double distance, double maxReach, CheatConfig cfg) {
-        if (!cfg.isFlagOnViolation()) {
-            return;
-        }
-        long now = System.currentTimeMillis();
-        long decayMillis = cfg.getViolationDecaySeconds() * 1000L;
-        ViolationBucket bucket = violations.computeIfAbsent(uuid, ignored -> new ViolationBucket(now));
-
-        int count;
-        synchronized (bucket) {
-            if (now - bucket.lastViolationMillis >= decayMillis) {
-                bucket.count = 0;
-            }
-            bucket.lastViolationMillis = now;
-            bucket.count++;
-            count = bucket.count;
-            if (count >= cfg.getViolationThreshold()) {
-                bucket.count = 0;
-            } else {
-                return;
-            }
-        }
-
-        if (cfg.isAlertStaff()) {
-            String message = String.format(
-                    "[AntiESPFreecam] %s triggered %s (distance %.2f > max %.2f, x%d)",
-                    playerName, type, distance, maxReach, count);
-            // [THREAD-SAFETY] Luôn chuyển tác vụ sendMessage() về Main Thread.
-            plugin.getServer().getScheduler().runTask(plugin, () -> {
-                for (Player staff : plugin.getServer().getOnlinePlayers()) {
-                    if (staff.hasPermission("antiespfreecam.alerts")) {
-                        staff.sendMessage(message);
-                    }
-                }
-                plugin.getLogger().warning(message);
-            });
-        }
-    }
-
     public int getViolationCount(UUID uuid) {
-        ViolationBucket bucket = violations.get(uuid);
-        if (bucket == null) {
-            return 0;
-        }
-        synchronized (bucket) {
-            return bucket.count;
-        }
+        return alertManager.getViolationCount(uuid);
     }
 
     public void clearViolations(UUID uuid) {
-        violations.remove(uuid);
+        alertManager.clear(uuid);
     }
 
     public void pruneStale() {
-        long cutoff = System.currentTimeMillis() - (configRef.get().getViolationDecaySeconds() * 2000L);
-        violations.entrySet().removeIf(e -> {
-            synchronized (e.getValue()) {
-                return e.getValue().lastViolationMillis < cutoff;
-            }
-        });
-    }
-
-    private static final class ViolationBucket {
-        int count;
-        long lastViolationMillis;
-
-        ViolationBucket(long now) {
-            this.lastViolationMillis = now;
-        }
+        alertManager.pruneStale();
     }
 }
